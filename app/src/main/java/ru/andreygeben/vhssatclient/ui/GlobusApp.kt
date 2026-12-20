@@ -423,12 +423,16 @@ private fun GlobusSourcesScreen(
     }
     fun refreshSource(src: GlobusSource) {
         if (busy) return
-        if (src.kind == "file") return
         busy = true; message = "Обновляю «${src.title}»…"
         scope.launch {
             try {
                 val list = withContext(Dispatchers.IO) {
-                    GlobusPlaylist.load(src)
+                    val parsed = if (src.kind == "file") {
+                        GlobusPlaylist.fromFile(java.io.File(src.url)).second
+                    } else {
+                        GlobusPlaylist.load(src)
+                    }
+                    TimeShift.enrichFromSidecar(src, parsed)
                 }
                 withContext(Dispatchers.IO) { store.cacheEntries(src.id, list) }
                 message = "Обновлено: ${src.title} · ${list.size} каналов"; onChanged()
@@ -551,7 +555,7 @@ private fun GlobusSourcesScreen(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { store.select(src.id); onOpenSource() }, enabled = !busy) { Text(if (isSel) "Открыть" else "Смотреть") }
-                                if (src.kind != "file") Button(onClick = { refreshSource(src) }, enabled = !busy) { Text("Обновить") }
+                                Button(onClick = { refreshSource(src) }, enabled = !busy) { Text("Обновить") }
                                 Button(onClick = {
                                     val wasSelected = src.id == selectedId
                                     store.remove(src.id); reset()
