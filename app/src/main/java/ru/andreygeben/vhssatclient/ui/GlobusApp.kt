@@ -34,7 +34,9 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.andreygeben.vhssatclient.data.Channel
@@ -83,6 +85,27 @@ fun GlobusApp() {
     var restoreChannelId by remember { mutableStateOf<Int?>(null) }
     var selectedGroup by remember { mutableStateOf("all") }
     var tableView by remember { mutableStateOf(store.tableView()) }
+    val cameraStore = remember { CameraStore(context) }
+    var cameras by remember { mutableStateOf(cameraStore.loadAll()) }
+    var showCameras by remember { mutableStateOf(false) }
+    val cameraAlertFlow = remember { MutableSharedFlow<CameraAlert>(extraBufferCapacity = 16) }
+    var cameraAlert by remember { mutableStateOf<CameraAlert?>(null) }
+    LaunchedEffect(cameras) {
+        coroutineScope {
+            cameras.filter { it.eventsEnabled && !it.eventsUrl.isNullOrBlank() }.forEach { cam ->
+                launch(Dispatchers.IO) {
+                    CameraRuntime.pollCameraEvents(cam) { alert -> cameraAlertFlow.tryEmit(alert) }
+                }
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        cameraAlertFlow.collect { alert ->
+            cameraAlert = alert
+            delay(3_000)
+            if (cameraAlert === alert) cameraAlert = null
+        }
+    }
     val checkScope = rememberCoroutineScope()
     val chime = rememberSearchChime()
     LaunchedEffect(Unit) {
@@ -119,6 +142,7 @@ fun GlobusApp() {
     }
     LaunchedEffect(sources) { if (sources.isEmpty()) showSources = true }
     VhsTvTheme {
+        Box(Modifier.fillMaxSize()) {
         when {
             !introDone -> GlobusLoading(if (sources.isEmpty()) "Добро пожаловать в Globus-TV…" else "Открываем твои каналы…")
             selectedAmbientId != null && GlobusAmbient.byId(selectedAmbientId)?.kind == "clock" -> {
@@ -139,6 +163,7 @@ fun GlobusApp() {
                 PlayerScreen(
                     channel = ambientChannel(item, store.favoriteKey(GlobusAmbient.uri(item)) in favorites),
                     serverUrl = "", streamUrl = GlobusAmbient.uri(item), loop = true,
+                    cameras = cameras,
                     onBack = { restoreChannelId = lastFocusedChannelId; selectedAmbientId = null },
                     onNextChannel = {
                         val next = GlobusAmbient.items[(pos + 1) % GlobusAmbient.items.size]
@@ -156,6 +181,8 @@ fun GlobusApp() {
                 PlayerScreen(
                     channel = channelOf(idx, e, store.favoriteKey(e.url) in favorites), serverUrl = "", streamUrl = e.directUrl ?: e.url,
                     streamHeaders = GlobusHealth.headers(e, active),
+                    streamSourceUrl = e.url,
+                    cameras = cameras,
                     onBack = { restoreChannelId = lastFocusedChannelId; selectedIndex = null },
                     onNextChannel = {
                         var i = idx + 1; while (i in entries.indices && !adultEnabled && entries[i].adult) i++
@@ -165,6 +192,18 @@ fun GlobusApp() {
                         var i = idx - 1; while (i >= 0 && !adultEnabled && entries[i].adult) i--
                         if (i >= 0) { selectedIndex = i; lastFocusedChannelId = i + 1 }
                     }
+                )
+            }
+            showCameras -> {
+                CameraSettingsScreen(
+                    cameras = cameras,
+                    onCameras = { list -> cameraStore.saveAll(list); cameras = cameraStore.loadAll() },
+                    onTestAlert = { cam ->
+                        cameraAlertFlow.tryEmit(
+                            CameraAlert(cam.id, cam.number, cam.name, "Движение")
+                        )
+                    },
+                    onClose = { showCameras = false }
                 )
             }
             showSources || active == null || (entries.isEmpty() && !loading) -> {
@@ -226,6 +265,7 @@ fun GlobusApp() {
                         onRestoreHandled = { restoreChannelId = null },
                         onChannelFocused = { id -> lastFocusedChannelId = id },
                         onSettings = { showSources = true },
+                        onCameras = { showCameras = true },
                         onFavoriteToggle = { ch ->
                             val ambient = ch.sourceType == "ambient"
                             val url = if (ambient) GlobusAmbient.byId(ch.id)?.let { GlobusAmbient.uri(it) }
@@ -264,6 +304,25 @@ fun GlobusApp() {
                     )
                 }
             }
+        }
+        cameraAlert?.let { alert ->
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 22.dp, end = 22.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xF20A1520))
+                    .border(1.dp, VhsColors.Teal.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    "●  ${alert.message} · камера №${alert.cameraNumber} «${alert.cameraName}»",
+                    color = VhsColors.TextPrimary,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1
+                )
+            }
+        }
         }
     }
 }

@@ -33,8 +33,8 @@ android {
         create("standalone") {
             dimension = "edition"
             applicationId = "ru.andreygeben.globustv"
-            versionCode = 12
-            versionName = "1.1.10"
+            versionCode = 15
+            versionName = "1.1.14"
             // NextLib includes FFmpeg decoders for TV CPUs (TCL here is 32-bit ARM).
             ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         }
@@ -71,6 +71,7 @@ android {
         compose = true
     }
 
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -98,6 +99,7 @@ dependencies {
     // Media3 ExoPlayer (HLS)
     implementation("androidx.media3:media3-exoplayer:1.7.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.7.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.7.1")
     implementation("androidx.media3:media3-ui:1.7.1")
     // Software FFmpeg audio fallback: MPEG-1/2 Layer II, AC-3/E-AC-3 etc. on TVs
     // whose hardware MediaCodec list doesn't include an IPTV audio codec.

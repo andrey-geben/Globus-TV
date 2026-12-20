@@ -123,6 +123,7 @@ fun ChannelGridScreen(
     restoreChannelId: Int? = null,
     onRestoreHandled: () -> Unit = {},
     onChannelFocused: ((Int) -> Unit)? = null,
+    onCameras: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val firstCardFocus = remember { FocusRequester() }
@@ -346,7 +347,7 @@ fun ChannelGridScreen(
                 .padding(start = 42.dp, end = 42.dp, top = 24.dp, bottom = 14.dp)
         ) {
             GridHeader(total = channels.size, live = liveCount, standalone = standalone,
-                contextLabel = headerContext, onSettings = onSettings, checking = checking,
+                contextLabel = headerContext, onSettings = onSettings, onCameras = onCameras, checking = checking,
                 checkDone = checkDone, checkTotal = checkTotal, onCheck = onCheck,
                 tableView = tableView, onViewChange = onViewChange)
             Spacer(Modifier.height(13.dp))
@@ -992,6 +993,7 @@ private fun ChannelSectionHeader(group: ChannelGroup) {
 
 @Composable
 private fun GlobusStandaloneHeader(total: Int, live: Int, contextLabel: String, onSettings: (() -> Unit)?,
+                                   onCameras: (() -> Unit)?,
                                    checking: Boolean, checkDone: Int, checkTotal: Int, onCheck: (() -> Unit)?,
                                    tableView: Boolean, onViewChange: ((Boolean) -> Unit)?) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1017,6 +1019,13 @@ private fun GlobusStandaloneHeader(total: Int, live: Int, contextLabel: String, 
                 Text("⚙  ИСТОЧНИКИ", style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold), color = VhsColors.BlueSoft, maxLines = 1, softWrap = false)
             }
         }
+        if (onCameras != null) {
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.clip(CircleShape).border(1.dp, VhsColors.Teal.copy(alpha = .46f), CircleShape)
+                .clickable(enabled = !checking, onClick = onCameras).padding(horizontal = 13.dp, vertical = 9.dp)) {
+                Text("◉  КАМЕРЫ", style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold), color = VhsColors.Teal, maxLines = 1, softWrap = false)
+            }
+        }
         if (onViewChange != null) {
             Spacer(Modifier.width(10.dp))
             ViewModeSwitch(tableView = tableView, onChange = onViewChange)
@@ -1026,7 +1035,7 @@ private fun GlobusStandaloneHeader(total: Int, live: Int, contextLabel: String, 
 
 @Composable
 private fun GridHeader(total: Int, live: Int, standalone: Boolean = false, contextLabel: String = "",
-                        onSettings: (() -> Unit)? = null, checking: Boolean = false,
+                        onSettings: (() -> Unit)? = null, onCameras: (() -> Unit)? = null, checking: Boolean = false,
                         checkDone: Int = 0, checkTotal: Int = 0, onCheck: (() -> Unit)? = null,
                         tableView: Boolean = false, onViewChange: ((Boolean) -> Unit)? = null) {
     var clock by remember { mutableStateOf(currentTime()) }
@@ -1037,7 +1046,7 @@ private fun GridHeader(total: Int, live: Int, standalone: Boolean = false, conte
         }
     }
     if (standalone) {
-        GlobusStandaloneHeader(total, live, contextLabel, onSettings, checking, checkDone, checkTotal, onCheck, tableView, onViewChange)
+        GlobusStandaloneHeader(total, live, contextLabel, onSettings, onCameras, checking, checkDone, checkTotal, onCheck, tableView, onViewChange)
         return
     }
 

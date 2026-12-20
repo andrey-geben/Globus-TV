@@ -1,6 +1,6 @@
 package ru.andreygeben.vhssatclient.ui
 
-import android.view.KeyEvent
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -9,6 +9,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,39 +19,62 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.MediaItem
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
-import androidx.media3.ui.PlayerView
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import ru.andreygeben.vhssatclient.data.Channel
+import ru.andreygeben.vhssatclient.globus.GlobusEntry
+import ru.andreygeben.vhssatclient.globus.GlobusHealth
+import ru.andreygeben.vhssatclient.globus.GlobusSource
 import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+private const val PLAYER_TAG = "GlobusPlayer"
+private const val PANEL_AUTO_CLOSE_MS = 5_000L
+private const val MANUAL_MOVE_STEP_DP = 8
+private val PANEL_ACTIONS = listOf("Настроить углы", "Сбросить", "Готово")
 
 @Composable
 fun PlayerScreen(
@@ -59,19 +85,199 @@ fun PlayerScreen(
     onPrevChannel: () -> Unit,
     streamUrl: String? = null,
     streamHeaders: Map<String, String> = emptyMap(),
+    /** Original playlist URL; used to re-resolve a muxed-audio media playlist. */
+    streamSourceUrl: String? = null,
+    cameras: List<CameraConfig> = emptyList(),
     loop: Boolean = false
 ) {
     val context = LocalContext.current
     val hostView = LocalView.current
+    val density = LocalDensity.current
+    val frameStore = remember { FrameGeometryStore(context) }
+    // One screen-wide profile for ALL channels (never keyed by channel id).
+    var profile by remember { mutableStateOf(frameStore.load()) }
+    var panelOpen by remember { mutableStateOf(false) }
+    var panelOnActions by remember { mutableStateOf(false) }
+    var actionIndex by remember { mutableStateOf(0) }
+    var manualEditing by remember { mutableStateOf(false) }
+    var manualDraft by remember { mutableStateOf<Quad?>(null) }
+    var manualCorner by remember { mutableStateOf(0) }
+    var viewSize by remember { mutableStateOf(IntSize.Zero) }
+    var videoAspect by remember { mutableStateOf(FRAME_ASPECT_16_9) }
+    var activityTick by remember { mutableStateOf(0) }
+    var statusNote by remember { mutableStateOf<String?>(null) }
     var showOverlay by remember(channel.id) { mutableStateOf(true) }
-    val hlsUrl = streamUrl ?: "${serverUrl.trimEnd('/')}/hls/${channel.id}/index.m3u8"
+    val rootFocus = remember { FocusRequester() }
+    val keyStepPx = with(density) { MANUAL_MOVE_STEP_DP.dp.toPx() }
+    val initialUrl = streamUrl ?: "${serverUrl.trimEnd('/')}/hls/${channel.id}/index.m3u8"
+    var playbackUrl by remember(channel.id, initialUrl) { mutableStateOf(initialUrl) }
     var ready by remember(channel.id) {
         mutableStateOf(streamUrl != null || !channel.onDemand || channel.running)
     }
     var audioIssue by remember { mutableStateOf<String?>(null) }
+    var activeCamera by remember { mutableStateOf<CameraConfig?>(null) }
+    var cameraFullscreen by remember { mutableStateOf(false) }
+    val cameraScope = rememberCoroutineScope()
+    var ptzSeq by remember { mutableStateOf(0) }
 
-    // System Back must return to the channel grid, including during warm-up.
-    BackHandler(onBack = onBack)
+    // Panel/helper actions. Mode changes are applied and saved immediately;
+    // Back closes the panel/manual editor without ever zapping on its own.
+    fun openPanel() {
+        panelOpen = true
+        manualEditing = false
+        panelOnActions = false
+        actionIndex = 0
+        statusNote = profile.mode.description
+        showOverlay = false
+        activityTick++
+    }
+
+    fun closePanel() {
+        panelOpen = false
+        manualEditing = false
+        manualDraft = null
+        panelOnActions = false
+        statusNote = null
+        activityTick++
+    }
+
+    fun applyMode(mode: FrameMode) {
+        if (profile.mode != mode) {
+            profile = profile.copy(mode = mode)
+            frameStore.saveMode(mode)
+            Log.i(PLAYER_TAG, "Frame mode -> ${mode.name}")
+        }
+        if (mode != FrameMode.MANUAL) manualDraft = null
+        statusNote = mode.description
+        activityTick++
+    }
+
+    fun cycleMode(delta: Int) {
+        val modes = FrameMode.values()
+        val next = modes[(profile.mode.ordinal + delta + modes.size) % modes.size]
+        applyMode(next)
+    }
+
+    fun resetAllFrames() {
+        profile = frameStore.reset()
+        manualDraft = null
+        manualEditing = false
+        panelOpen = true
+        panelOnActions = false
+        actionIndex = 0
+        statusNote = "Сброшено: «Вписать» — общий профиль для всех каналов"
+        activityTick++
+        Log.i(PLAYER_TAG, "Frame profile reset -> FIT")
+    }
+
+    fun startManualEditing() {
+        if (profile.mode != FrameMode.MANUAL) {
+            profile = profile.copy(mode = FrameMode.MANUAL)
+            frameStore.saveMode(FrameMode.MANUAL)
+        }
+        manualDraft = profile.manual
+        manualCorner = 0
+        manualEditing = true
+        panelOnActions = false
+        statusNote = null
+        activityTick++
+        Log.i(PLAYER_TAG, "Manual frame editor opened")
+    }
+
+    fun saveManualAndReturn() {
+        val quad = manualDraft
+        profile = if (quad != null) {
+            frameStore.saveManual(quad)
+            FrameProfile(FrameMode.MANUAL, quad)
+        } else {
+            frameStore.saveMode(FrameMode.MANUAL)
+            profile.copy(mode = FrameMode.MANUAL)
+        }
+        manualEditing = false
+        manualDraft = null
+        panelOpen = true
+        panelOnActions = false
+        actionIndex = 0
+        statusNote = if (quad != null) "Ручная подгонка сохранена · общий профиль" else "Ручной режим без изменений"
+        activityTick++
+        Log.i(PLAYER_TAG, "Manual frame saved")
+    }
+
+    fun runPanelAction(index: Int) {
+        when (index) {
+            0 -> startManualEditing()
+            1 -> resetAllFrames()
+            else -> closePanel()
+        }
+    }
+
+    fun moveCorner(index: Int, dxPx: Float, dyPx: Float) {
+        val w = viewSize.width.toFloat()
+        val h = viewSize.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val base = manualDraft ?: profile.manual ?: fitQuad(w, h, videoAspect)
+        val moved = moveManualCorner(base, index, dxPx / w, dyPx / h, w, h) ?: return
+        if (moved != base) {
+            manualDraft = moved
+            activityTick++
+        }
+    }
+
+    fun openCamera(cam: CameraConfig) {
+        if (cam.rtspUrl.isNullOrBlank() && cam.snapshotUrl.isNullOrBlank()) return
+        val old = activeCamera
+        if (old != null && old.id != cam.id) {
+            ptzSeq++
+            cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(old) } }
+        }
+        ptzSeq++
+        activeCamera = cam
+        cameraFullscreen = false
+        panelOpen = false
+        manualEditing = false
+        manualDraft = null
+        panelOnActions = false
+        statusNote = null
+        showOverlay = false
+        activityTick++
+        Log.i(PLAYER_TAG, "Camera ${cam.number} opened in PiP")
+    }
+
+    fun closeCamera() {
+        val cam = activeCamera ?: return
+        ptzSeq++
+        cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(cam) } }
+        activeCamera = null
+        cameraFullscreen = false
+        Log.i(PLAYER_TAG, "Camera closed")
+    }
+
+    fun sendPtz(cam: CameraConfig, pan: Float, tilt: Float) {
+        if (!cam.ptzSupported) return
+        val seq = ++ptzSeq
+        cameraScope.launch {
+            withContext(Dispatchers.IO) { runCatching { OnvifClient.ptzMove(cam, pan, tilt, 0f) } }
+            delay(2_500)
+            if (ptzSeq == seq) {
+                withContext(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(cam) } }
+            }
+        }
+    }
+
+    fun stopPtz(cam: CameraConfig) {
+        ptzSeq++
+        cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(cam) } }
+    }
+
+    // System Back closes the camera first, then the panel/editor, never the channel.
+    BackHandler {
+        when {
+            activeCamera != null -> closeCamera()
+            manualEditing -> saveManualAndReturn()
+            panelOpen -> closePanel()
+            else -> onBack()
+        }
+    }
 
     // The server client keeps the original per-player hint. Globus-TV instead
     // owns one session-wide Activity window flag (MainActivity.keepGlobusAwake),
@@ -90,8 +296,25 @@ fun PlayerScreen(
     // read timeout does not expire while the server is still preparing it.
     LaunchedEffect(channel.id) {
         if (!ready) {
-            withContext(Dispatchers.IO) { warmOnDemand(hlsUrl) }
+            withContext(Dispatchers.IO) { warmOnDemand(initialUrl) }
             ready = true
+        }
+    }
+
+    // Some providers' multiplexed HLS masters declare only avc1 in CODECS.
+    // Media3 then hides the real muxed MPEG audio track. GlobusHealth.probe
+    // inspects the newest segment and returns a media-playlist URL only when
+    // muxed audio was actually proven. Resolve it in parallel with startup and
+    // reconnect to it (same stream, same decoder policy) instead of waiting
+    // forever on a master that can never expose audio.
+    LaunchedEffect(ready, channel.id, streamSourceUrl) {
+        if (!ready) return@LaunchedEffect
+        val origin = streamSourceUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (playbackUrl != origin) return@LaunchedEffect
+        val resolved = resolvePlaybackDirectUrl(origin, streamHeaders, channel.name)
+        if (resolved != null && resolved != playbackUrl) {
+            Log.i(PLAYER_TAG, "Resolved a muxed-audio media playlist for playback")
+            playbackUrl = resolved
         }
     }
 
@@ -102,6 +325,44 @@ fun PlayerScreen(
         if (ready && showOverlay) {
             kotlinx.coroutines.delay(5_000)
             showOverlay = false
+        }
+    }
+
+    // Zapping while the panel is closed gets rid of any stale panel state.
+    LaunchedEffect(channel.id) {
+        activeCamera = null
+        cameraFullscreen = false
+        ptzSeq++
+        panelOpen = false
+        manualEditing = false
+        manualDraft = null
+        panelOnActions = false
+        actionIndex = 0
+        statusNote = null
+        activityTick++
+    }
+
+    // Put real focus on the full-screen player root. Without a focus target a
+    // Compose onPreviewKeyEvent is never called and the TV remote stays silent
+    // (this was the 1.1.12 bug: OK did not open the panel). Re-request it
+    // whenever the panel/editor closes so keys can never get stranded on a
+    // removed button.
+    LaunchedEffect(ready, channel.id, panelOpen, manualEditing) {
+        if (!ready) return@LaunchedEffect
+        delay(40)
+        runCatching { rootFocus.requestFocus() }
+    }
+
+    // Auto-close the mode panel after five idle seconds. The manual editor is
+    // an explicit edit session (Back saves, Reset returns to Fit), so its
+    // timer is suspended until the user is back in the panel.
+    LaunchedEffect(panelOpen, manualEditing, activityTick) {
+        if (panelOpen && !manualEditing) {
+            delay(PANEL_AUTO_CLOSE_MS)
+            if (panelOpen && !manualEditing) {
+                panelOpen = false
+                statusNote = null
+            }
         }
     }
 
@@ -147,23 +408,74 @@ fun PlayerScreen(
             exoPlayer.release()
         }
     }
-    LaunchedEffect(exoPlayer, hlsUrl) {
-        audioIssue = null
+    // Silent, in-place recovery for HLS streams whose MPEG-TS audio PID appears
+    // after the first video segments or whose master playlist hides muxed audio.
+    // The user opens the channel once; we never leave PlayerScreen or change
+    // the decoder policy. Up to three recovery attempts are made; each one
+    // re-resolves a media playlist when muxed audio is proven, otherwise it
+    // reconnects the same URL before reporting a problem.
+    fun startStream() {
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         exoPlayer.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         exoPlayer.volume = 1f
-        exoPlayer.setMediaItem(MediaItem.fromUri(hlsUrl))
+        exoPlayer.setMediaItem(MediaItem.fromUri(playbackUrl))
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
+    LaunchedEffect(exoPlayer, playbackUrl) {
+        audioIssue = null
+        Log.i(PLAYER_TAG, "Starting playback (extension renderer mode ON, no PREFER)")
+        startStream()
+        var retries = 0
+        while (true) {
+            delay(if (retries == 0) 18_000L else 8_000L)
+            val tracks = exoPlayer.currentTracks
+            if (tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) return@LaunchedEffect
+            if (retries >= 3) {
+                audioIssue = "Звук не появился после трёх автоматических попыток. Видео доступно без звука."
+                Log.w(PLAYER_TAG, "Audio recovery exhausted after 3 attempts")
+                return@LaunchedEffect
+            }
+            retries++
+            Log.i(PLAYER_TAG, "Audio group missing; recovery attempt $retries/3")
+            val origin = streamSourceUrl?.takeIf { it.isNotBlank() }
+            val resolved = if (origin != null) {
+                resolvePlaybackDirectUrl(origin, streamHeaders, channel.name)
+            } else {
+                null
+            }
+            if (resolved != null && resolved != playbackUrl) {
+                Log.i(PLAYER_TAG, "Switching to resolved muxed-audio media playlist")
+                playbackUrl = resolved
+                return@LaunchedEffect
+            }
+            startStream()
+        }
+    }
+
+    fun updateVideoAspect(size: VideoSize) {
+        val ratio = if (size.pixelWidthHeightRatio.isFinite() && size.pixelWidthHeightRatio > 0f) {
+            size.pixelWidthHeightRatio
+        } else {
+            1f
+        }
+        if (size.width > 0 && size.height > 0) {
+            videoAspect = size.width * ratio / size.height
+            Log.i(PLAYER_TAG, "Video size ${size.width}x${size.height}, pixelRatio=$ratio, aspect=$videoAspect")
+        }
+    }
     val audioListener = remember(exoPlayer) {
         object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                updateVideoAspect(videoSize)
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
                 if (tracks.groups.isEmpty()) return
                 val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
                 if (groups.isEmpty()) {
-                    audioIssue = "В этом потоке нет аудиодорожки"
+                    // Not final yet: LaunchedEffect retries the same stream in place.
                     return
                 }
                 val selected = groups.firstOrNull { it.isSelected }
@@ -172,6 +484,7 @@ fun PlayerScreen(
                 }
                 if (problemGroup != null) {
                     audioIssue = null
+                    Log.i(PLAYER_TAG, "Audio available: groups=${groups.size}, alreadySelected=${problemGroup.isSelected}")
                     if (!problemGroup.isSelected) {
                         val idx = (0 until problemGroup.length).firstOrNull { problemGroup.isTrackSupported(it) }
                         if (idx != null) {
@@ -181,6 +494,7 @@ fun PlayerScreen(
                     }
                 } else {
                     val fmt = groups.firstOrNull()?.getTrackFormat(0)
+                    Log.w(PLAYER_TAG, "Unsupported audio track: ${fmt?.sampleMimeType}")
                     audioIssue = "Аудиокодек не поддерживается ТВ: ${fmt?.sampleMimeType ?: "неизвестный формат"}. Видео идёт без звука."
                 }
             }
@@ -188,18 +502,196 @@ fun PlayerScreen(
     }
     DisposableEffect(exoPlayer, audioListener) {
         exoPlayer.addListener(audioListener)
+        updateVideoAspect(exoPlayer.videoSize)
         onDispose { exoPlayer.removeListener(audioListener) }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = false
-                    keepScreenOn = !channel.standaloneMode
+    fun handlePlayerKey(event: KeyEvent): Boolean {
+        val cam = activeCamera
+        if (cam != null) {
+            when (event.key) {
+                Key.DirectionUp -> { sendPtz(cam, 0f, 0.45f); return true }
+                Key.DirectionDown -> { sendPtz(cam, 0f, -0.45f); return true }
+                Key.DirectionLeft -> { sendPtz(cam, -0.45f, 0f); return true }
+                Key.DirectionRight -> { sendPtz(cam, 0.45f, 0f); return true }
+                Key.DirectionCenter, Key.Enter -> {
+                    cameraFullscreen = !cameraFullscreen
+                    return true
                 }
+            }
+        }
+        if (!panelOpen && !manualEditing) {
+            val digit = when (event.key) {
+                Key.One -> 1
+                Key.Two -> 2
+                Key.Three -> 3
+                Key.Four -> 4
+                Key.Five -> 5
+                Key.Six -> 6
+                Key.Seven -> 7
+                Key.Eight -> 8
+                Key.Nine -> 9
+                else -> 0
+            }
+            if (digit != 0) {
+                cameras.firstOrNull { it.number == digit }?.let { selected ->
+                    openCamera(selected)
+                    return true
+                }
+            }
+        }
+        when (event.key) {
+            Key.DirectionUp -> {
+                if (manualEditing) {
+                    moveCorner(manualCorner, 0f, -keyStepPx)
+                    return true
+                }
+                if (panelOpen) {
+                    if (panelOnActions) {
+                        panelOnActions = false
+                        activityTick++
+                    }
+                    return true
+                }
+                onPrevChannel()
+                return true
+            }
+            Key.DirectionDown -> {
+                if (manualEditing) {
+                    moveCorner(manualCorner, 0f, keyStepPx)
+                    return true
+                }
+                if (panelOpen) {
+                    if (!panelOnActions) {
+                        panelOnActions = true
+                        actionIndex = 0
+                        activityTick++
+                    }
+                    return true
+                }
+                onNextChannel()
+                return true
+            }
+            Key.DirectionLeft -> {
+                if (manualEditing) {
+                    moveCorner(manualCorner, -keyStepPx, 0f)
+                    return true
+                }
+                if (panelOpen) {
+                    if (panelOnActions) {
+                        actionIndex = (actionIndex + PANEL_ACTIONS.size - 1) % PANEL_ACTIONS.size
+                        activityTick++
+                    } else {
+                        cycleMode(-1)
+                    }
+                    return true
+                }
+                return false
+            }
+            Key.DirectionRight -> {
+                if (manualEditing) {
+                    moveCorner(manualCorner, keyStepPx, 0f)
+                    return true
+                }
+                if (panelOpen) {
+                    if (panelOnActions) {
+                        actionIndex = (actionIndex + 1) % PANEL_ACTIONS.size
+                        activityTick++
+                    } else {
+                        cycleMode(1)
+                    }
+                    return true
+                }
+                return false
+            }
+            Key.DirectionCenter, Key.Enter -> {
+                if (manualEditing) {
+                    manualCorner = (manualCorner + 1) % 4
+                    activityTick++
+                    return true
+                }
+                if (!panelOpen) {
+                    openPanel()
+                    return true
+                }
+                if (panelOnActions) {
+                    runPanelAction(actionIndex)
+                    return true
+                }
+                if (profile.mode == FrameMode.MANUAL) startManualEditing() else closePanel()
+                return true
+            }
+            Key.Menu, Key.Info -> {
+                if (!panelOpen && !manualEditing) {
+                    showOverlay = !showOverlay
+                    activityTick++
+                }
+                return true
+            }
+            Key.MediaPlayPause -> {
+                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                return true
+            }
+            Key.MediaNext -> {
+                onNextChannel()
+                return true
+            }
+            Key.MediaPrevious -> {
+                onPrevChannel()
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    fun handlePlayerKeyUp(event: KeyEvent): Boolean {
+        val cam = activeCamera ?: return false
+        if (event.key == Key.DirectionUp || event.key == Key.DirectionDown ||
+            event.key == Key.DirectionLeft || event.key == Key.DirectionRight
+        ) {
+            stopPtz(cam)
+            return true
+        }
+        return false
+    }
+
+    val renderedMode = if (manualEditing) FrameMode.MANUAL else profile.mode
+    val renderedManual = if (manualEditing) {
+        manualDraft
+    } else if (profile.mode == FrameMode.MANUAL) {
+        profile.manual
+    } else {
+        null
+    }
+    val editorQuad = if (manualEditing && viewSize.width > 0 && viewSize.height > 0) {
+        manualDraft ?: profile.manual
+            ?: fitQuad(viewSize.width.toFloat(), viewSize.height.toFloat(), videoAspect)
+    } else {
+        null
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onSizeChanged { viewSize = it }
+            .focusRequester(rootFocus)
+            .onPreviewKeyEvent { event ->
+                when (event.type) {
+                    KeyEventType.KeyDown -> handlePlayerKey(event)
+                    KeyEventType.KeyUp -> handlePlayerKeyUp(event)
+                    else -> false
+                }
+            }
+            .focusable()
+    ) {
+        AndroidView(
+            factory = { ctx -> GlobusVideoTextureView(ctx) },
+            update = { view ->
+                view.bindPlayer(exoPlayer)
+                view.setFrameGeometry(renderedMode, renderedManual, videoAspect)
             },
+            onRelease = { view -> view.bindPlayer(null) },
             modifier = Modifier.fillMaxSize()
         )
         audioIssue?.let { issue ->
@@ -210,33 +702,417 @@ fun PlayerScreen(
             }
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .onPreviewKeyEvent { keyEvent ->
-                    if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when (keyEvent.key) {
-                        Key.DirectionUp -> { onPrevChannel(); true }
-                        Key.DirectionDown -> { onNextChannel(); true }
-                        Key.Back -> { onBack(); true }
-                        Key.Menu, Key.Info -> { showOverlay = !showOverlay; true }
-                        Key.MediaPlayPause -> {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                            true
-                        }
-                        Key.MediaNext -> { onNextChannel(); true }
-                        Key.MediaPrevious -> { onPrevChannel(); true }
-                        else -> false
-                    }
-                }
-        )
-
         AnimatedVisibility(
-            visible = showOverlay,
+            visible = showOverlay && !panelOpen && !manualEditing,
             enter = fadeIn(tween(durationMillis = 220)),
             exit = fadeOut(tween(durationMillis = 450))
         ) {
             PlayerInfoCard(channel)
+        }
+
+        if (panelOpen && !manualEditing) {
+            FrameControlPanel(
+                mode = profile.mode,
+                onActionsRow = panelOnActions,
+                actionIndex = actionIndex,
+                statusNote = statusNote,
+                onModeClick = { mode -> applyMode(mode) },
+                onActionClick = { index ->
+                    actionIndex = index
+                    runPanelAction(index)
+                },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+
+        if (manualEditing && editorQuad != null) {
+            ManualFrameEditor(
+                quad = editorQuad,
+                selectedCorner = manualCorner,
+                onSelectCorner = { corner ->
+                    manualCorner = corner
+                    activityTick++
+                },
+                onMoveCorner = { corner, dx, dy -> moveCorner(corner, dx, dy) },
+                onReset = { resetAllFrames() },
+                onSave = { saveManualAndReturn() }
+            )
+        }
+
+        activeCamera?.let { camera ->
+            if (cameraFullscreen) {
+                CameraStage(
+                    camera = camera,
+                    fullscreen = true,
+                    modifier = Modifier.matchParentSize()
+                )
+            } else {
+                Box(Modifier.align(Alignment.BottomEnd).padding(18.dp)) {
+                    CameraStage(
+                        camera = camera,
+                        fullscreen = false,
+                        modifier = Modifier.width(400.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FrameControlPanel(
+    mode: FrameMode,
+    onActionsRow: Boolean,
+    actionIndex: Int,
+    statusNote: String?,
+    onModeClick: (FrameMode) -> Unit,
+    onActionClick: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(18.dp)
+    val hint = if (onActionsRow) {
+        "◀ ▶ — выбрать действие   ·   OK — выполнить   ·   ▲ — режимы   ·   Back — закрыть"
+    } else {
+        val okHint = if (mode == FrameMode.MANUAL) "OK — открыть углы" else "OK — закрыть"
+        "◀ ▶ — режим (применяется сразу)   ·   ▼ — действия   ·   $okHint   ·   Back — закрыть"
+    }
+    Column(
+        modifier = modifier
+            .padding(horizontal = 24.dp, vertical = 20.dp)
+            .widthIn(max = 880.dp)
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0xE60A1520))
+            .border(1.dp, VhsColors.Blue.copy(alpha = 0.45f), shape)
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "ГЕОМЕТРИЯ КАДРА",
+                    color = VhsColors.BlueSoft,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp
+                    )
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Режим: ${mode.title}",
+                    color = VhsColors.TextPrimary,
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                )
+            }
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(VhsColors.Teal.copy(alpha = 0.14f))
+                    .padding(horizontal = 11.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    "ОБЩИЙ ПРОФИЛЬ · ВСЕ КАНАЛЫ",
+                    color = VhsColors.Teal,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp
+                    )
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FrameMode.values().forEach { item ->
+                FrameModeChip(
+                    label = item.title,
+                    selected = item == mode,
+                    onClick = { onModeClick(item) }
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            statusNote ?: mode.description,
+            color = VhsColors.TextSecondary,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(9.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PANEL_ACTIONS.forEachIndexed { index, label ->
+                FrameActionButton(
+                    label = label,
+                    highlighted = onActionsRow && actionIndex == index,
+                    accent = VhsColors.Blue,
+                    onClick = { onActionClick(index) }
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            hint,
+            color = VhsColors.TextMuted,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FrameModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) VhsColors.Blue.copy(alpha = 0.28f) else Color(0x14FFFFFF))
+            .border(
+                if (selected) 1.5.dp else 1.dp,
+                if (selected) VhsColors.Blue else Color(0x33FFFFFF),
+                shape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 8.dp)
+    ) {
+        Text(
+            label,
+            color = if (selected) Color.White else VhsColors.TextSecondary,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 15.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            ),
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun FrameActionButton(
+    label: String,
+    highlighted: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (highlighted) accent.copy(alpha = 0.26f) else Color(0x14FFFFFF))
+            .border(
+                if (highlighted) 1.5.dp else 1.dp,
+                if (highlighted) accent else Color(0x33FFFFFF),
+                shape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Text(
+            label,
+            color = if (highlighted) Color.White else VhsColors.TextPrimary,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun ManualFrameEditor(
+    quad: Quad,
+    selectedCorner: Int,
+    onSelectCorner: (Int) -> Unit,
+    onMoveCorner: (Int, Float, Float) -> Unit,
+    onReset: () -> Unit,
+    onSave: () -> Unit
+) {
+    val latestQuad by rememberUpdatedState(quad)
+    val latestSelect by rememberUpdatedState(onSelectCorner)
+    val latestMove by rememberUpdatedState(onMoveCorner)
+    val grabRadiusPx = with(LocalDensity.current) { 44.dp.toPx() }
+    val labelPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Canvas(
+            modifier = Modifier
+                .matchParentSize()
+                .pointerInput(Unit) {
+                    var dragCorner = -1
+                    detectDragGestures(
+                        onDragStart = { position ->
+                            val q = latestQuad
+                            val points = q.toPixelArray(size.width.toFloat(), size.height.toFloat())
+                            var best = -1
+                            var bestDistance = grabRadiusPx
+                            for (i in 0 until 4) {
+                                val distance = hypot(points[i * 2] - position.x, points[i * 2 + 1] - position.y)
+                                if (distance <= bestDistance) {
+                                    bestDistance = distance
+                                    best = i
+                                }
+                            }
+                            dragCorner = best
+                            if (best >= 0) latestSelect(best)
+                        },
+                        onDrag = { change, dragAmount ->
+                            if (dragCorner >= 0) {
+                                change.consume()
+                                latestMove(dragCorner, dragAmount.x, dragAmount.y)
+                            }
+                        },
+                        onDragEnd = { dragCorner = -1 },
+                        onDragCancel = { dragCorner = -1 }
+                    )
+                }
+        ) {
+            val w = size.width
+            val h = size.height
+            val points = quad.toPixelArray(w, h)
+            drawRect(Color.Black.copy(alpha = 0.18f))
+            val path = Path()
+            path.moveTo(points[0], points[1])
+            path.lineTo(points[2], points[3])
+            path.lineTo(points[4], points[5])
+            path.lineTo(points[6], points[7])
+            path.close()
+            drawPath(
+                path,
+                VhsColors.Blue.copy(alpha = 0.35f),
+                style = Stroke(width = 9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            drawPath(
+                path,
+                Color.White,
+                style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            labelPaint.textSize = 13.dp.toPx()
+            for (i in 0 until 4) {
+                val center = Offset(points[i * 2], points[i * 2 + 1])
+                val selected = i == selectedCorner
+                val radius = (if (selected) 17.dp else 12.dp).toPx()
+                if (selected) {
+                    drawCircle(VhsColors.Amber.copy(alpha = 0.22f), radius + 9.dp.toPx(), center)
+                }
+                drawCircle(
+                    if (selected) VhsColors.Amber else Color(0xE6071019),
+                    radius,
+                    center
+                )
+                drawCircle(
+                    if (selected) Color.White else VhsColors.Blue,
+                    radius,
+                    center,
+                    style = Stroke(width = if (selected) 3.5.dp.toPx() else 2.5.dp.toPx())
+                )
+                labelPaint.color = if (selected) 0xFF08131D.toInt() else android.graphics.Color.WHITE
+                val baseline = center.y - (labelPaint.ascent() + labelPaint.descent()) / 2f
+                drawContext.canvas.nativeCanvas.drawText((i + 1).toString(), center.x, baseline, labelPaint)
+            }
+        }
+
+        val hintShape = RoundedCornerShape(16.dp)
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 18.dp, start = 24.dp, end = 24.dp)
+                .widthIn(max = 760.dp)
+                .fillMaxWidth()
+                .clip(hintShape)
+                .background(Color(0xE60A1520))
+                .border(1.dp, VhsColors.Amber.copy(alpha = 0.55f), hintShape)
+                .padding(horizontal = 18.dp, vertical = 10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "РУЧНАЯ ПОДГОНКА КАДРА",
+                    color = VhsColors.Amber,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp
+                    )
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "общий профиль · все каналы",
+                    color = VhsColors.Teal,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "OK — выбрать следующий угол   ·   стрелки — двигать угол",
+                color = VhsColors.TextPrimary,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Мышью или касанием — тянуть угол за маркер",
+                color = VhsColors.TextSecondary,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Back — сохранить и вернуться к панели.  «Сбросить» → «Вписать»: кнопка ниже или ▼ → «Сбросить» в панели.",
+                color = VhsColors.TextSecondary,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        val barShape = RoundedCornerShape(16.dp)
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 24.dp, end = 24.dp, bottom = 20.dp)
+                .widthIn(max = 760.dp)
+                .fillMaxWidth()
+                .clip(barShape)
+                .background(Color(0xE60A1520))
+                .border(1.dp, VhsColors.Blue.copy(alpha = 0.45f), barShape)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val current = quad[selectedCorner]
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Угол ${selectedCorner + 1} из 4 · ${FrameCornerNames[selectedCorner]}",
+                    color = VhsColors.TextPrimary,
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "${(current.x * 100f).roundToInt()}% × ${(current.y * 100f).roundToInt()}%   ·   OK — к следующему углу",
+                    color = VhsColors.TextSecondary,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                    maxLines = 1
+                )
+            }
+            FrameActionButton(
+                label = "Сбросить",
+                highlighted = false,
+                accent = VhsColors.Amber,
+                onClick = onReset
+            )
+            Spacer(Modifier.width(8.dp))
+            FrameActionButton(
+                label = "Сохранить",
+                highlighted = true,
+                accent = VhsColors.Blue,
+                onClick = onSave
+            )
         }
     }
 }
@@ -443,4 +1319,27 @@ private fun warmOnDemand(hlsUrl: String): Boolean {
     } catch (_: Exception) {
         false
     }
+}
+
+/**
+ * Uses the same resolver as the health screen: only returns a different URL
+ * when a segment was proven to contain muxed audio, so separate audio
+ * renditions are never bypassed accidentally.
+ */
+private suspend fun resolvePlaybackDirectUrl(
+    url: String,
+    headers: Map<String, String>,
+    channelName: String
+): String? = withContext(Dispatchers.IO) {
+    runCatching {
+        val entry = GlobusEntry(
+            name = channelName,
+            url = url,
+            userAgent = headers["User-Agent"],
+            referer = headers["Referer"]
+        )
+        val source = GlobusSource(title = "playback", kind = "url")
+        val result = GlobusHealth.probe(entry, source)
+        if (result.alive) result.directUrl?.takeIf { it != url } else null
+    }.getOrNull()
 }
