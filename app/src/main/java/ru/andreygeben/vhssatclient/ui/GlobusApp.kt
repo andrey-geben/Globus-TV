@@ -59,7 +59,7 @@ private fun ambientChannel(item: GlobusAmbientItem, favorite: Boolean): Channel 
 fun GlobusApp() {
     val context = LocalContext.current.applicationContext
     val store = remember { GlobusStore(context) }
-    val initialSources = remember { store.prepareBundledProvider() }
+    val initialSources = remember { store.prepareSources() }
     var sources by remember { mutableStateOf(initialSources) }
     var selectedId by remember {
         mutableStateOf(store.selectedId()?.takeIf { id -> store.sources().any { it.id == id } }
@@ -106,17 +106,6 @@ fun GlobusApp() {
         if (cached.isNotEmpty() || src.kind == "file") {
             entries = cached
             error = if (cached.isEmpty()) "Локальный плейлист пуст — удалите источник и загрузите файл снова" else null
-            return@LaunchedEffect
-        }
-        if (src.kind == "builtin") {
-            loading = true
-            try {
-                val fresh = withContext(Dispatchers.IO) { GlobusPlaylist.loadBundled(context, src.url) }
-                withContext(Dispatchers.IO) { store.cacheEntries(src.id, fresh) }
-                entries = fresh; error = null
-            } catch (e: Exception) {
-                if (entries.isEmpty()) error = e.message ?: "Не удалось прочитать встроенный плейлист"
-            } finally { loading = false }
             return@LaunchedEffect
         }
         loading = true
@@ -374,7 +363,7 @@ private fun GlobusSourcesScreen(
         scope.launch {
             try {
                 val list = withContext(Dispatchers.IO) {
-                    if (src.kind == "builtin") GlobusPlaylist.loadBundled(context, src.url) else GlobusPlaylist.load(src)
+                    GlobusPlaylist.load(src)
                 }
                 withContext(Dispatchers.IO) { store.cacheEntries(src.id, list) }
                 message = "Обновлено: ${src.title} · ${list.size} каналов"; onChanged()
@@ -493,7 +482,7 @@ private fun GlobusSourcesScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { store.select(src.id); onOpenSource() }, enabled = !busy) { Text(if (isSel) "Открыть" else "Смотреть") }
                                 if (src.kind != "file") Button(onClick = { refreshSource(src) }, enabled = !busy) { Text("Обновить") }
-                                if (src.kind != "builtin") Button(onClick = {
+                                Button(onClick = {
                                     val wasSelected = src.id == selectedId
                                     store.remove(src.id); reset()
                                     if (wasSelected) message = "Источник удалён. Выберите или добавьте другой."

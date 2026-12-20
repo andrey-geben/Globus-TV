@@ -28,7 +28,7 @@ import javax.crypto.spec.GCMParameterSpec
 data class GlobusSource(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
-    val kind: String, // url | file | xtream | builtin
+    val kind: String, // url | file | xtream — all sources are supplied by the user
     val url: String = "",
     val username: String = "",
     val encryptedPassword: String = "",
@@ -41,13 +41,11 @@ data class GlobusSource(
     val kindLabel: String get() = when (kind) {
         "xtream" -> "XTREAM CODES"
         "file" -> "ФАЙЛ"
-        "builtin" -> "МОЙ ПРОВАЙДЕР"
         else -> "M3U / M3U8"
     }
     val detail: String get() = when (kind) {
         "file" -> url
         "xtream" -> url
-        "builtin" -> "Встроенный плейлист"
         else -> url.substringAfter("://").substringBefore("/")
     }
 }
@@ -96,12 +94,6 @@ object GlobusCatalog {
         if (q.isEmpty()) return items
         return items.filter { it.title.lowercase().contains(q) || it.subtitle.lowercase().contains(q) || it.keywords.contains(q) }
     }
-}
-
-object GlobusBuiltin {
-    const val ID = "builtin-provider"
-    const val ASSET = "provider/playlist.m3u"
-    const val TITLE = "Мой провайдер"
 }
 
 data class GlobusAmbientItem(
@@ -208,37 +200,29 @@ class GlobusStore(context: Context) {
     fun cacheEntries(id: String, entries: List<GlobusEntry>) { cacheFile(id).writeText(json.encodeToString(entries)) }
 
     /**
-     * Personal build: remove every previously saved public-catalog source/cache,
-     * install the bundled provider M3U as the selected source, and invalidate its
-     * cache only when the bundled playlist itself changes. Other user-added
-     * sources (URL/file/Xtream) are preserved.
+     * Provider-independent startup: no playlist is bundled. Older builds installed
+     * a personal "builtin-provider" source automatically; remove only that legacy
+     * source/cache on update. User-added URL, file, Xtream and public sources stay.
+     * With no sources the UI opens the «Источники» screen and waits for the user.
      */
-    fun prepareBundledProvider(): List<GlobusSource> {
+    fun prepareSources(): List<GlobusSource> {
         val old = sources()
-        // One-time cleanup of the previously added public programs. The search
-        // button stays functional: a public source added later is user's choice.
-        val firstRun = !prefs.getBoolean("provider_migration_done", false)
-        if (firstRun) {
-            old.filter { it.kind == "public" }.forEach { runCatching { cacheFile(it.id).delete() } }
-            prefs.edit().putBoolean("provider_migration_done", true).apply()
+        val builtinIds = old.filter { it.kind == "builtin" || it.id == "builtin-provider" }.map { it.id }.toSet()
+        if (builtinIds.isEmpty()) return old
+        builtinIds.forEach { id ->
+            runCatching { cacheFile(id).delete() }
+            prefs.edit().remove("favorites_$id").apply()
         }
-        val kept = if (firstRun) old.filterNot { it.kind == "public" } else old
-        val bytes = app.assets.open(GlobusBuiltin.ASSET).use { it.readBytes() }
-        val crc = java.util.zip.CRC32().apply { update(bytes) }.value
-        val signature = "${bytes.size}:$crc"
-        if (prefs.getString("builtin_asset_sig", null) != signature) {
-            cacheFile(GlobusBuiltin.ID).delete()
-            prefs.edit().putString("builtin_asset_sig", signature).apply()
+        val kept = old.filterNot { it.id in builtinIds }
+        saveSources(kept)
+        val editor = prefs.edit().remove("builtin_asset_sig")
+        val current = selectedId()
+        if (current == null || current in builtinIds || kept.none { it.id == current }) {
+            val fallback = kept.firstOrNull()?.id
+            if (fallback == null) editor.remove("selected") else editor.putString("selected", fallback)
         }
-        val previous = old.firstOrNull { it.id == GlobusBuiltin.ID }
-        val builtin = GlobusSource(
-            id = GlobusBuiltin.ID, title = GlobusBuiltin.TITLE, kind = "builtin",
-            url = GlobusBuiltin.ASSET, createdAt = previous?.createdAt ?: System.currentTimeMillis()
-        )
-        val result = listOf(builtin) + kept.filterNot { it.id == GlobusBuiltin.ID }
-        saveSources(result)
-        if (firstRun || selectedId()?.let { id -> result.any { it.id == id } } != true) select(GlobusBuiltin.ID)
-        return result.map { it.copy(password = GlobusSecret.decrypt(it.encryptedPassword)) }
+        editor.apply()
+        return kept
     }
 }
 
@@ -334,14 +318,6 @@ object GlobusPlaylist {
                 parse(fetchText(source.url, source.userAgent, source.referer), source.url)
             }
         }.also { if (it.isEmpty()) throw IOException("В плейлисте не найдено поддерживаемых HTTP(S) каналов") }
-    }
-    /** Reads the personal playlist embedded in the APK assets, never from the network. */
-    fun loadBundled(context: Context, assetPath: String = GlobusBuiltin.ASSET): List<GlobusEntry> {
-        val bytes = context.applicationContext.assets.open(assetPath).use { it.readBytes() }
-        if (bytes.size > MAX_PLAYLIST) throw IOException("Встроенный плейлист больше 32 МБ")
-        val list = parse(bytes.toString(Charsets.UTF_8))
-        if (list.isEmpty()) throw IOException("Во встроенном плейлисте не найдено каналов HTTP(S)")
-        return list
     }
     fun fromUri(context: Context, uri: Uri): Pair<String, List<GlobusEntry>> {
         val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
