@@ -66,7 +66,15 @@ data class GlobusEntry(
     val hasAudio: Boolean? = null,
     val audioDetail: String? = null,
     /** Resolved HLS media playlist for masters whose CODECS wrongly omit muxed audio. */
-    val directUrl: String? = null
+    val directUrl: String? = null,
+    /** Provider-side archive metadata; never embedded, comes from playlist/sidecar. */
+    val tvgId: String? = null,
+    val archiveBase: String? = null,
+    val catchupSource: String? = null,
+    val catchupDays: Int? = null,
+    /** IPTVPORTAL-compatible EPG JSON-RPC endpoint from local sidecar. */
+    val epgEndpoint: String? = null,
+    val epgLanguageId: Int? = null
 )
 
 data class GlobusCatalogItem(
@@ -287,7 +295,10 @@ object GlobusPlaylist {
                 logo = attrs["tvg-logo"]?.takeIf { it.isNotBlank() },
                 group = attrs["group-title"]?.takeIf { it.isNotBlank() },
                 userAgent = entryAgent, referer = entryReferer,
-                adult = isAdultText(attrs["group-title"], name, attrs["tvg-name"])
+                adult = isAdultText(attrs["group-title"], name, attrs["tvg-name"]),
+                tvgId = attrs["tvg-id"]?.trim()?.takeIf { it.isNotBlank() },
+                catchupSource = (attrs["catchup-source"] ?: attrs["catchup_source"])?.trim()?.takeIf { it.isNotBlank() },
+                catchupDays = attrs["catchup-days"]?.toIntOrNull()
             ))
             meta = null; entryAgent = null; entryReferer = null
         }

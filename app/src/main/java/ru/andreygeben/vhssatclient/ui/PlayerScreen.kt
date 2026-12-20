@@ -63,10 +63,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import ru.andreygeben.vhssatclient.globus.ArchiveGuide
 import ru.andreygeben.vhssatclient.data.Channel
 import ru.andreygeben.vhssatclient.globus.GlobusEntry
 import ru.andreygeben.vhssatclient.globus.GlobusHealth
 import ru.andreygeben.vhssatclient.globus.GlobusSource
+import ru.andreygeben.vhssatclient.globus.TimeShift
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -74,7 +79,8 @@ import kotlin.math.roundToInt
 private const val PLAYER_TAG = "GlobusPlayer"
 private const val PANEL_AUTO_CLOSE_MS = 5_000L
 private const val MANUAL_MOVE_STEP_DP = 8
-private val PANEL_ACTIONS = listOf("Настроить углы", "Сбросить", "Готово")
+private const val ACTION_ARCHIVE = "Архив"
+private const val ACTION_LIVE = "В эфир"
 
 @Composable
 fun PlayerScreen(
@@ -87,6 +93,8 @@ fun PlayerScreen(
     streamHeaders: Map<String, String> = emptyMap(),
     /** Original playlist URL; used to re-resolve a muxed-audio media playlist. */
     streamSourceUrl: String? = null,
+    /** Same playlist entry: carries optional provider archive metadata (never bundled). */
+    archiveEntry: GlobusEntry? = null,
     cameras: List<CameraConfig> = emptyList(),
     loop: Boolean = false
 ) {
@@ -119,10 +127,194 @@ fun PlayerScreen(
     var cameraFullscreen by remember { mutableStateOf(false) }
     val cameraScope = rememberCoroutineScope()
     var ptzSeq by remember { mutableStateOf(0) }
+    // Provider-side TV archive (time shift). OK still opens the frame geometry
+    // panel; Archive is an action inside that panel.
+    var archivePlaybackUrl by remember(channel.id) { mutableStateOf<String?>(null) }
+    var archiveStartSec by remember(channel.id) { mutableStateOf<Long?>(null) }
+    var archivePickerOpen by remember { mutableStateOf(false) }
+    var archiveChoice by remember { mutableStateOf(0) }
+    var archiveChecking by remember { mutableStateOf(false) }
+    var archiveNote by remember { mutableStateOf<String?>(null) }
+    var archiveNowSec by remember { mutableStateOf(System.currentTimeMillis() / 1000L) }
+    var archiveRequestSeq by remember(channel.id) { mutableStateOf(0) }
+    val archiveAvailable = TimeShift.available(archiveEntry)
+    val archiveHasGuide = ArchiveGuide.hasGuide(archiveEntry)
+    var archiveGuideDays by remember(channel.id) { mutableStateOf<Map<Int, List<ArchiveGuide.Program>>>(emptyMap()) }
+    var archiveGuideDay by remember { mutableStateOf(0) }
+    var archiveGuideIndex by remember { mutableStateOf(0) }
+    var archiveGuideLoading by remember { mutableStateOf(false) }
+    var archiveGuideReady by remember { mutableStateOf(false) }
+    var archiveGuideError by remember { mutableStateOf<String?>(null) }
+    var archiveProgramTitle by remember(channel.id) { mutableStateOf<String?>(null) }
+
+    fun currentPanelActions(): List<String> {
+        val actions = mutableListOf("Настроить углы", "Сбросить")
+        if (archivePlaybackUrl != null) actions.add(ACTION_LIVE)
+        else if (archiveAvailable) actions.add(ACTION_ARCHIVE)
+        actions.add("Готово")
+        return actions
+    }
+
+    fun returnToLive(note: String? = null) {
+        archiveRequestSeq++
+        archiveChecking = false
+        archivePlaybackUrl = null
+        archiveStartSec = null
+        archiveProgramTitle = null
+        archivePickerOpen = false
+        archiveNote = null
+        archiveGuideLoading = false
+        archiveGuideReady = false
+        archiveGuideError = null
+        panelOpen = false
+        manualEditing = false
+        manualDraft = null
+        panelOnActions = false
+        statusNote = note
+        showOverlay = false
+        activityTick++
+    }
+
+    fun openArchivePicker() {
+        if (!archiveAvailable || archiveChecking) return
+        val seq = ++archiveRequestSeq
+        archiveChecking = false
+        archiveNote = null
+        archiveChoice = archiveChoice.coerceIn(0, TimeShift.choices.size - 1)
+        archiveGuideDay = 0
+        archiveGuideIndex = 0
+        archiveGuideDays = emptyMap()
+        archiveGuideError = null
+        archiveGuideReady = false
+        archiveGuideLoading = archiveHasGuide
+        if (archiveHasGuide) {
+            val entry = archiveEntry
+            cameraScope.launch {
+                val loaded = mutableMapOf<Int, List<ArchiveGuide.Program>>()
+                if (entry != null) {
+                    for (day in 0..3) {
+                        val list = ArchiveGuide.fetchDay(entry, day)
+                        if (list.isNotEmpty()) loaded[day] = list
+                    }
+                }
+                if (seq != archiveRequestSeq) return@launch
+                archiveGuideDays = loaded
+                archiveGuideLoading = false
+                archiveGuideReady = true
+                if (loaded.isEmpty()) {
+                    archiveGuideError = "Программа передач недоступна — выберите смещение."
+                } else {
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    val today = loaded[0].orEmpty().filter { it.startSec <= nowSec }
+                    val current = today.indexOfFirst { it.stopSec > nowSec }
+                    archiveGuideIndex = if (current >= 0) current else today.lastIndex.coerceAtLeast(0)
+                }
+            }
+        }
+        archivePickerOpen = true
+        panelOpen = false
+        manualEditing = false
+        manualDraft = null
+        panelOnActions = false
+        statusNote = null
+        showOverlay = false
+        activityTick++
+    }
+
+    fun closeArchivePicker(reopenPanel: Boolean) {
+        archiveRequestSeq++
+        archiveChecking = false
+        archiveNote = null
+        archivePickerOpen = false
+        archiveGuideLoading = false
+        if (reopenPanel) {
+            panelOpen = true
+            panelOnActions = true
+            actionIndex = currentPanelActions().indexOf(ACTION_ARCHIVE).coerceAtLeast(0)
+        }
+        activityTick++
+    }
+
+    fun chooseArchive(offsetSec: Int) {
+        if (archiveChecking || archivePlaybackUrl != null) return
+        val entry = archiveEntry ?: return
+        val now = System.currentTimeMillis() / 1000L
+        val start = (now - offsetSec).coerceAtLeast(0L)
+        val url = TimeShift.archiveUrl(entry, start, offsetSec.toLong() + 120L)
+        if (url == null) {
+            archiveNote = "Архив для этого канала недоступен"
+            return
+        }
+        val seq = ++archiveRequestSeq
+        archiveChecking = true
+        archiveNote = "Проверяю архив…"
+        cameraScope.launch {
+            val ok = withContext(Dispatchers.IO) { TimeShift.probe(url, streamHeaders) }
+            if (seq != archiveRequestSeq) return@launch
+            archiveChecking = false
+            if (!ok) {
+                archiveNote = "Архив для этого канала сейчас недоступен. Остаёмся в эфире."
+                return@launch
+            }
+            archiveProgramTitle = null
+            archiveStartSec = start
+            archivePlaybackUrl = url
+            archivePickerOpen = false
+            archiveNote = null
+            panelOpen = false
+            manualEditing = false
+            manualDraft = null
+            panelOnActions = false
+            statusNote = null
+            showOverlay = false
+            archiveNowSec = System.currentTimeMillis() / 1000L
+            activityTick++
+            Log.i(PLAYER_TAG, "Archive playback started, offset=${offsetSec}s")
+        }
+    }
+
+    fun chooseArchiveProgram(program: ArchiveGuide.Program) {
+        if (archiveChecking || archivePlaybackUrl != null) return
+        if (program.startSec > System.currentTimeMillis() / 1000L) return
+        val entry = archiveEntry ?: return
+        val duration = (program.stopSec - program.startSec).coerceAtLeast(30L)
+        val url = TimeShift.archiveUrl(entry, program.startSec, duration)
+        if (url == null) {
+            archiveNote = "Архив этой передачи недоступен."
+            return
+        }
+        val seq = ++archiveRequestSeq
+        archiveChecking = true
+        archiveNote = "Проверяю архив…"
+        cameraScope.launch {
+            val ok = withContext(Dispatchers.IO) { TimeShift.probe(url, streamHeaders) }
+            if (seq != archiveRequestSeq) return@launch
+            archiveChecking = false
+            if (!ok) {
+                archiveNote = "Архив этой передачи сейчас недоступен. Остаёмся в эфире."
+                return@launch
+            }
+            archiveProgramTitle = program.title.take(70)
+            archiveStartSec = program.startSec
+            archivePlaybackUrl = url
+            archivePickerOpen = false
+            archiveNote = null
+            panelOpen = false
+            manualEditing = false
+            manualDraft = null
+            panelOnActions = false
+            statusNote = null
+            showOverlay = false
+            archiveNowSec = System.currentTimeMillis() / 1000L
+            activityTick++
+            Log.i(PLAYER_TAG, "Archive program playback started")
+        }
+    }
 
     // Panel/helper actions. Mode changes are applied and saved immediately;
     // Back closes the panel/manual editor without ever zapping on its own.
     fun openPanel() {
+        archivePickerOpen = false
         panelOpen = true
         manualEditing = false
         panelOnActions = false
@@ -204,9 +396,11 @@ fun PlayerScreen(
     }
 
     fun runPanelAction(index: Int) {
-        when (index) {
-            0 -> startManualEditing()
-            1 -> resetAllFrames()
+        when (currentPanelActions().getOrNull(index)) {
+            "Настроить углы" -> startManualEditing()
+            "Сбросить" -> resetAllFrames()
+            ACTION_ARCHIVE -> openArchivePicker()
+            ACTION_LIVE -> returnToLive()
             else -> closePanel()
         }
     }
@@ -234,6 +428,10 @@ fun PlayerScreen(
         activeCamera = cam
         cameraFullscreen = false
         panelOpen = false
+        archivePickerOpen = false
+        archiveChecking = false
+        archiveRequestSeq++
+        archiveGuideLoading = false
         manualEditing = false
         manualDraft = null
         panelOnActions = false
@@ -274,7 +472,9 @@ fun PlayerScreen(
         when {
             activeCamera != null -> closeCamera()
             manualEditing -> saveManualAndReturn()
+            archivePickerOpen -> closeArchivePicker(reopenPanel = true)
             panelOpen -> closePanel()
+            archivePlaybackUrl != null -> returnToLive("В эфир")
             else -> onBack()
         }
     }
@@ -312,7 +512,8 @@ fun PlayerScreen(
         val origin = streamSourceUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         if (playbackUrl != origin) return@LaunchedEffect
         val resolved = resolvePlaybackDirectUrl(origin, streamHeaders, channel.name)
-        if (resolved != null && resolved != playbackUrl) {
+        // Never replace the media while the user is watching the archive.
+        if (archivePlaybackUrl == null && resolved != null && resolved != playbackUrl) {
             Log.i(PLAYER_TAG, "Resolved a muxed-audio media playlist for playback")
             playbackUrl = resolved
         }
@@ -333,6 +534,16 @@ fun PlayerScreen(
         activeCamera = null
         cameraFullscreen = false
         ptzSeq++
+        archiveRequestSeq++
+        archiveChecking = false
+        archivePickerOpen = false
+        archiveNote = null
+        archivePlaybackUrl = null
+        archiveStartSec = null
+        archiveProgramTitle = null
+        archiveGuideLoading = false
+        archiveGuideReady = false
+        archiveGuideError = null
         panelOpen = false
         manualEditing = false
         manualDraft = null
@@ -423,8 +634,34 @@ fun PlayerScreen(
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
-    LaunchedEffect(exoPlayer, playbackUrl) {
+    fun startArchiveStream(url: String) {
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
+        exoPlayer.volume = 1f
+        exoPlayer.setMediaItem(MediaItem.fromUri(url))
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+    fun seekArchive(deltaMs: Long) {
+        if (archivePlaybackUrl == null) return
+        val duration = exoPlayer.duration
+        var target = (exoPlayer.currentPosition.coerceAtLeast(0L) + deltaMs).coerceAtLeast(0L)
+        if (duration != C.TIME_UNSET && duration > 0) {
+            target = target.coerceAtMost((duration - 700L).coerceAtLeast(0L))
+        }
+        exoPlayer.seekTo(target)
+        archiveNowSec = System.currentTimeMillis() / 1000L
+        activityTick++
+    }
+    LaunchedEffect(exoPlayer, playbackUrl, archivePlaybackUrl) {
         audioIssue = null
+        val archive = archivePlaybackUrl
+        if (archive != null) {
+            Log.i(PLAYER_TAG, "Starting archive playback (VOD, extension renderer mode ON)")
+            startArchiveStream(archive)
+            return@LaunchedEffect
+        }
         Log.i(PLAYER_TAG, "Starting playback (extension renderer mode ON, no PREFER)")
         startStream()
         var retries = 0
@@ -451,6 +688,19 @@ fun PlayerScreen(
                 return@LaunchedEffect
             }
             startStream()
+        }
+    }
+    // Advance the archive clock, and go live automatically when VOD reaches the live edge.
+    LaunchedEffect(exoPlayer, archivePlaybackUrl) {
+        if (archivePlaybackUrl == null) return@LaunchedEffect
+        while (true) {
+            archiveNowSec = System.currentTimeMillis() / 1000L
+            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                Log.i(PLAYER_TAG, "Archive reached the live edge; returning to live")
+                returnToLive()
+                break
+            }
+            delay(750L)
         }
     }
 
@@ -520,7 +770,93 @@ fun PlayerScreen(
                 }
             }
         }
-        if (!panelOpen && !manualEditing) {
+        if (archivePickerOpen) {
+            val guideMode = archiveHasGuide && (archiveGuideLoading || archiveGuideError == null)
+            if (guideMode) {
+                if (archiveGuideLoading) return true
+                val nowSec = System.currentTimeMillis() / 1000L
+                fun programsForDay(day: Int): List<ArchiveGuide.Program> =
+                    archiveGuideDays[day].orEmpty().filter { it.startSec <= nowSec }
+                fun defaultIndex(day: Int): Int {
+                    val list = programsForDay(day)
+                    if (list.isEmpty()) return 0
+                    if (day == 0) {
+                        val current = list.indexOfFirst { it.stopSec > nowSec }
+                        return if (current >= 0) current else list.lastIndex
+                    }
+                    return list.lastIndex
+                }
+                when (event.key) {
+                    Key.DirectionLeft -> {
+                        val next = (archiveGuideDay + 1).coerceAtMost(3)
+                        if (next != archiveGuideDay) {
+                            archiveGuideDay = next
+                            archiveGuideIndex = defaultIndex(next)
+                            archiveNote = null
+                            activityTick++
+                        }
+                        return true
+                    }
+                    Key.DirectionRight -> {
+                        val next = (archiveGuideDay - 1).coerceAtLeast(0)
+                        if (next != archiveGuideDay) {
+                            archiveGuideDay = next
+                            archiveGuideIndex = defaultIndex(next)
+                            archiveNote = null
+                            activityTick++
+                        }
+                        return true
+                    }
+                    Key.DirectionUp -> {
+                        archiveGuideIndex = (archiveGuideIndex - 1).coerceAtLeast(0)
+                        activityTick++
+                        return true
+                    }
+                    Key.DirectionDown -> {
+                        val last = (programsForDay(archiveGuideDay).size - 1).coerceAtLeast(0)
+                        archiveGuideIndex = (archiveGuideIndex + 1).coerceAtMost(last)
+                        activityTick++
+                        return true
+                    }
+                    Key.DirectionCenter, Key.Enter -> {
+                        val list = programsForDay(archiveGuideDay)
+                        if (!archiveChecking && list.isNotEmpty()) {
+                            chooseArchiveProgram(list[archiveGuideIndex.coerceIn(0, list.lastIndex)])
+                        }
+                        return true
+                    }
+                    else -> return false
+                }
+            }
+            when (event.key) {
+                Key.DirectionLeft -> {
+                    archiveChoice = (archiveChoice + TimeShift.choices.size - 1) % TimeShift.choices.size
+                    activityTick++
+                    return true
+                }
+                Key.DirectionRight -> {
+                    archiveChoice = (archiveChoice + 1) % TimeShift.choices.size
+                    activityTick++
+                    return true
+                }
+                Key.DirectionUp -> {
+                    archiveChoice = (archiveChoice - 5).coerceAtLeast(0)
+                    activityTick++
+                    return true
+                }
+                Key.DirectionDown -> {
+                    archiveChoice = (archiveChoice + 5).coerceAtMost(TimeShift.choices.size - 1)
+                    activityTick++
+                    return true
+                }
+                Key.DirectionCenter, Key.Enter -> {
+                    if (!archiveChecking) chooseArchive(TimeShift.choices[archiveChoice].first)
+                    return true
+                }
+                else -> return false
+            }
+        }
+        if (!panelOpen && !manualEditing && !archivePickerOpen) {
             val digit = when (event.key) {
                 Key.One -> 1
                 Key.Two -> 2
@@ -579,11 +915,16 @@ fun PlayerScreen(
                 }
                 if (panelOpen) {
                     if (panelOnActions) {
-                        actionIndex = (actionIndex + PANEL_ACTIONS.size - 1) % PANEL_ACTIONS.size
+                        val actions = currentPanelActions()
+                        actionIndex = (actionIndex + actions.size - 1) % actions.size
                         activityTick++
                     } else {
                         cycleMode(-1)
                     }
+                    return true
+                }
+                if (archivePlaybackUrl != null) {
+                    seekArchive(-30_000L)
                     return true
                 }
                 return false
@@ -595,11 +936,16 @@ fun PlayerScreen(
                 }
                 if (panelOpen) {
                     if (panelOnActions) {
-                        actionIndex = (actionIndex + 1) % PANEL_ACTIONS.size
+                        val actions = currentPanelActions()
+                        actionIndex = (actionIndex + 1) % actions.size
                         activityTick++
                     } else {
                         cycleMode(1)
                     }
+                    return true
+                }
+                if (archivePlaybackUrl != null) {
+                    seekArchive(30_000L)
                     return true
                 }
                 return false
@@ -669,6 +1015,10 @@ fun PlayerScreen(
     } else {
         null
     }
+    val archiveLagSec = archiveStartSec?.let { start ->
+        val posSec = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000L
+        (archiveNowSec - (start + posSec)).coerceAtLeast(0L)
+    } ?: 0L
 
     Box(
         modifier = Modifier
@@ -701,6 +1051,9 @@ fun PlayerScreen(
                 Text("🔇  $issue", color = Color(0xFFFFD5DC), style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold))
             }
         }
+        if (archivePlaybackUrl != null) {
+            ArchiveBadge(lagSec = archiveLagSec, modifier = Modifier.align(Alignment.TopCenter))
+        }
 
         AnimatedVisibility(
             visible = showOverlay && !panelOpen && !manualEditing,
@@ -713,6 +1066,7 @@ fun PlayerScreen(
         if (panelOpen && !manualEditing) {
             FrameControlPanel(
                 mode = profile.mode,
+                actions = currentPanelActions(),
                 onActionsRow = panelOnActions,
                 actionIndex = actionIndex,
                 statusNote = statusNote,
@@ -721,6 +1075,55 @@ fun PlayerScreen(
                     actionIndex = index
                     runPanelAction(index)
                 },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+        if (archivePickerOpen) {
+            val guideMode = archiveHasGuide && (archiveGuideLoading || archiveGuideError == null)
+            if (guideMode) {
+                val nowSec = System.currentTimeMillis() / 1000L
+                val programs = archiveGuideDays[archiveGuideDay].orEmpty().filter { it.startSec <= nowSec }
+                ArchiveGuidePanel(
+                    dayIndex = archiveGuideDay,
+                    programs = programs,
+                    selectedIndex = archiveGuideIndex.coerceIn(0, (programs.size - 1).coerceAtLeast(0)),
+                    loading = archiveGuideLoading,
+                    note = archiveNote,
+                    onSelectDay = { day ->
+                        archiveGuideDay = day
+                        val list = archiveGuideDays[day].orEmpty().filter { it.startSec <= nowSec }
+                        val current = if (day == 0) list.indexOfFirst { it.stopSec > nowSec } else list.lastIndex
+                        archiveGuideIndex = (if (current >= 0) current else list.lastIndex).coerceAtLeast(0)
+                        archiveNote = null
+                        activityTick++
+                    },
+                    onSelectProgram = { index ->
+                        val program = programs.getOrNull(index)
+                        if (program != null) {
+                            archiveGuideIndex = index
+                            chooseArchiveProgram(program)
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            } else {
+                ArchivePickerPanel(
+                    choiceIndex = archiveChoice,
+                    checking = archiveChecking,
+                    note = archiveNote ?: archiveGuideError,
+                    onPick = { index ->
+                        archiveChoice = index
+                        chooseArchive(TimeShift.choices[index].first)
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
+        }
+        if (archivePlaybackUrl != null && !panelOpen && !manualEditing && !archivePickerOpen && activeCamera == null) {
+            ArchiveTimeline(
+                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                durationMs = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L,
+                title = archiveProgramTitle,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
@@ -762,6 +1165,7 @@ fun PlayerScreen(
 @Composable
 private fun FrameControlPanel(
     mode: FrameMode,
+    actions: List<String>,
     onActionsRow: Boolean,
     actionIndex: Int,
     statusNote: String?,
@@ -843,7 +1247,7 @@ private fun FrameControlPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            PANEL_ACTIONS.forEachIndexed { index, label ->
+            actions.forEachIndexed { index, label ->
                 FrameActionButton(
                     label = label,
                     highlighted = onActionsRow && actionIndex == index,
@@ -857,6 +1261,330 @@ private fun FrameControlPanel(
             hint,
             color = VhsColors.TextMuted,
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ArchiveBadge(lagSec: Long, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = modifier
+            .padding(horizontal = 24.dp, vertical = 16.dp)
+            .clip(shape)
+            .background(Color(0xE60A1520))
+            .border(1.dp, VhsColors.Teal.copy(alpha = 0.65f), shape)
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "◀ АРХИВ · −${formatTimeShiftLag(lagSec)}",
+            color = VhsColors.Teal,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        )
+        Spacer(Modifier.width(16.dp))
+        Text(
+            "◀ ▶ — ±30 с · OK — панель · Back — в эфир",
+            color = VhsColors.TextSecondary,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)
+        )
+    }
+}
+
+private fun formatTimeShiftLag(totalSec: Long): String {
+    val sec = totalSec.coerceAtLeast(0L)
+    val h = sec / 3600L
+    val m = (sec % 3600L) / 60L
+    val s = sec % 60L
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+}
+
+@Composable
+private fun ArchivePickerPanel(
+    choiceIndex: Int,
+    checking: Boolean,
+    note: String?,
+    onPick: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(18.dp)
+    val choices = TimeShift.choices
+    Column(
+        modifier = modifier
+            .padding(horizontal = 24.dp, vertical = 20.dp)
+            .widthIn(max = 880.dp)
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0xE60A1520))
+            .border(1.dp, VhsColors.Teal.copy(alpha = 0.45f), shape)
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "ТАЙМ-ШИФТ · АРХИВ",
+                    color = VhsColors.Teal,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp
+                    )
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Смотреть с выбранного момента",
+                    color = VhsColors.TextPrimary,
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                )
+            }
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(VhsColors.Teal.copy(alpha = 0.14f))
+                    .padding(horizontal = 11.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    "АРХИВ ПРОВАЙДЕРА",
+                    color = VhsColors.Teal,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp
+                    )
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            choices.take(5).forEachIndexed { index, (_, label) ->
+                FrameModeChip(label = label, selected = choiceIndex == index, onClick = { onPick(index) })
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            choices.drop(5).forEachIndexed { offset, (_, label) ->
+                val index = offset + 5
+                FrameModeChip(label = label, selected = choiceIndex == index, onClick = { onPick(index) })
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            note ?: "Выберите, насколько вернуть эфир. В архиве ◀ ▶ — ±30 секунд.",
+            color = when {
+                checking -> VhsColors.BlueSoft
+                note != null -> Color(0xFFFFD59A)
+                else -> VhsColors.TextSecondary
+            },
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "◀ ▶ ▲ ▼ — выбрать   ·   OK — включить архив   ·   Back — назад",
+            color = VhsColors.TextMuted,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ArchiveGuidePanel(
+    dayIndex: Int,
+    programs: List<ArchiveGuide.Program>,
+    selectedIndex: Int,
+    loading: Boolean,
+    note: String?,
+    onSelectDay: (Int) -> Unit,
+    onSelectProgram: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Column(
+        modifier = modifier
+            .padding(horizontal = 24.dp, vertical = 20.dp)
+            .widthIn(max = 880.dp)
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0xE60A1520))
+            .border(1.dp, VhsColors.Teal.copy(alpha = 0.45f), shape)
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "АРХИВ · ПЕРЕДАЧИ",
+                    color = VhsColors.Teal,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp
+                    )
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Выберите передачу",
+                    color = VhsColors.TextPrimary,
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                )
+            }
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(VhsColors.Teal.copy(alpha = 0.14f))
+                    .padding(horizontal = 11.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    "ПРОГРАММА ПЕРЕДАЧ",
+                    color = VhsColors.Teal,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp
+                    )
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (day in listOf(3, 2, 1, 0)) {
+                FrameModeChip(label = guideDayLabel(day), selected = dayIndex == day, onClick = { onSelectDay(day) })
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        when {
+            loading -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 14.dp)) {
+                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = VhsColors.Teal)
+                Spacer(Modifier.width(12.dp))
+                Text("Загружаю программу передач…", color = VhsColors.TextSecondary, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp))
+            }
+            programs.isEmpty() -> Text(
+                "За этот день передач нет. Нажмите ◀, чтобы выбрать день раньше.",
+                color = VhsColors.TextSecondary,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
+                modifier = Modifier.padding(vertical = 12.dp)
+            )
+            else -> {
+                val rows = 6
+                val start = (selectedIndex - 2).coerceIn(0, (programs.size - rows).coerceAtLeast(0))
+                val end = (start + rows).coerceAtMost(programs.size)
+                programs.subList(start, end).forEachIndexed { offset, program ->
+                    val index = start + offset
+                    GuideProgramRow(
+                        time = guideTimeRange(program),
+                        title = program.title,
+                        selected = index == selectedIndex,
+                        onClick = { onSelectProgram(index) }
+                    )
+                    if (offset < end - start - 1) Spacer(Modifier.height(4.dp))
+                }
+            }
+        }
+        note?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, color = Color(0xFFFFD59A), style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "◀ ▶ — день   ·   ▲ ▼ — передача   ·   OK — смотреть   ·   Back — назад",
+            color = VhsColors.TextMuted,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun GuideProgramRow(time: String, title: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (selected) VhsColors.Blue.copy(alpha = 0.30f) else Color(0x14FFFFFF))
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) VhsColors.Blue else Color(0x33FFFFFF), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            time,
+            color = if (selected) Color.White else VhsColors.TextSecondary,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+        )
+        Spacer(Modifier.width(14.dp))
+        Text(
+            title,
+            color = if (selected) Color.White else VhsColors.TextPrimary,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+private fun guideDayLabel(dayOffset: Int): String = when (dayOffset) {
+    0 -> "Сегодня"
+    1 -> "Вчера"
+    2 -> "Позавчера"
+    else -> "$dayOffset дня назад"
+}
+
+private fun guideTimeRange(program: ArchiveGuide.Program): String {
+    val format = SimpleDateFormat("HH:mm", Locale.US)
+    return "${format.format(Date(program.startSec * 1000L))}–${format.format(Date(program.stopSec * 1000L))}"
+}
+
+@Composable
+private fun ArchiveTimeline(positionMs: Long, durationMs: Long, title: String?, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(12.dp)
+    val fraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    Column(
+        modifier = modifier
+            .padding(start = 24.dp, end = 24.dp, bottom = 14.dp)
+            .widthIn(max = 900.dp)
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color(0xD90A1520))
+            .border(1.dp, VhsColors.Teal.copy(alpha = 0.35f), shape)
+            .padding(horizontal = 16.dp, vertical = 9.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                title ?: "Архив",
+                modifier = Modifier.weight(1f),
+                color = VhsColors.TextPrimary,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "${formatTimeShiftLag(positionMs / 1000L)} / ${formatTimeShiftLag(durationMs / 1000L)}",
+                color = VhsColors.BlueSoft,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            )
+        }
+        Spacer(Modifier.height(5.dp))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Color(0x33FFFFFF))
+        ) {
+            if (fraction > 0f) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(fraction.coerceAtLeast(0.001f))
+                        .fillMaxHeight()
+                        .background(VhsColors.Teal)
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "◀ −30 с   ·   ▶ +30 с   ·   OK — панель   ·   Back — в эфир",
+            color = VhsColors.TextMuted,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

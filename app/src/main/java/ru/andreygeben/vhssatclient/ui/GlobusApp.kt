@@ -122,7 +122,12 @@ fun GlobusApp() {
         }
         hiddenDeadCount = 0
         hiddenSilentCount = 0
-        val cached = withContext(Dispatchers.IO) { store.entries(src.id) }
+        val cached = withContext(Dispatchers.IO) {
+            val raw = store.entries(src.id)
+            val merged = TimeShift.enrichFromSidecar(src, raw)
+            if (merged != raw) store.cacheEntries(src.id, merged)
+            merged
+        }
         // Cached list is authoritative between explicit refreshes: this keeps
         // verified-health results and hidden dead/adult entries persistent
         // across app restarts without re-fetching hundreds of streams at boot.
@@ -133,7 +138,7 @@ fun GlobusApp() {
         }
         loading = true
         try {
-            val fresh = GlobusPlaylist.load(src)
+            val fresh = TimeShift.enrichFromSidecar(src, GlobusPlaylist.load(src))
             withContext(Dispatchers.IO) { store.cacheEntries(src.id, fresh) }
             entries = fresh; error = null
         } catch (e: Exception) {
@@ -182,6 +187,7 @@ fun GlobusApp() {
                     channel = channelOf(idx, e, store.favoriteKey(e.url) in favorites), serverUrl = "", streamUrl = e.directUrl ?: e.url,
                     streamHeaders = GlobusHealth.headers(e, active),
                     streamSourceUrl = e.url,
+                    archiveEntry = e,
                     cameras = cameras,
                     onBack = { restoreChannelId = lastFocusedChannelId; selectedIndex = null },
                     onNextChannel = {
