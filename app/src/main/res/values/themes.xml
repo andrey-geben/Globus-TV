@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.VHSSatClient" parent="android:Theme.Material.Light.NoActionBar">
+        <!-- Оставляем только стандартные атрибуты, которые есть в android:Theme.Material -->
+        <item name="android:colorPrimary">@color/purple_500</item>
+        <item name="android:colorAccent">@color/teal_200</item>
+    </style>
+</resources>

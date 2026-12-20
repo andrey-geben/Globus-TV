@@ -1,0 +1,108 @@
+GLOBUS-TV · УСПОКОЕНИЕ
+Встроенные атмосферные видео для личной сборки Globus-TV 1.0.0.
+
+Все ролики перекодированы в Full HD 1920x1080, H.264 High / AAC-LC 48 kHz
+stereo 192 kbit/s, длительность сокращена, видео и звук зациклены зеркально
+(вперёд + назад) для бесшовного повтора. Исходники получены с Wikimedia
+Commons; оригинальные файлы не входят в APK.
+
+1. fireplace.mp4 — "Камин"
+   Источник: «Fantastic-fireplace-fire-chimney-hearth-background - texture
+   - motion graphics - free video library.webm»
+   Автор: free video library
+   Лицензия: Creative Commons Attribution 3.0
+   https://creativecommons.org/licenses/by/3.0/
+   https://commons.wikimedia.org/wiki/File:Fantastic-fireplace-fire-chimney-hearth-_background_-_texture_-_motion_graphics_-_free_video_library.webm
+   Изменения: фрагмент 15 с → зеркальный цикл 30 с, масштаб 1080p,
+   H.264/AAC, звук усилен и зациклен.
+
+2. ocean.mp4 — "Море"
+   Источник: «Ocean waves at Lækjavik beach, Iceland.webm»
+   Автор: Alexander Grebenkov
+   Лицензия: Creative Commons Attribution 3.0
+   https://creativecommons.org/licenses/by/3.0/
+   https://commons.wikimedia.org/wiki/File:Ocean_waves_at_L%C3%A6kjavik_beach,_Iceland.webm
+   Изменения: фрагмент 8.4 с → зеркальный цикл 16.8 с, H.264/AAC,
+   лёгкая нормализация звука.
+
+3. aurora.mp4 — "Сияние"
+   Источник: «Glacier Bay Entrance Night Sky with Aurora and Moon.webm»
+   Автор: National Park Service (США)
+   Лицензия: Public Domain (общественное достояние)
+   https://commons.wikimedia.org/wiki/File:Glacier_Bay_Entrance_Night_Sky_with_Aurora_and_Moon.webm
+   Изменения: фрагмент 14 с → зеркальный цикл 28 с, H.264. Оригинальная
+   аудиодорожка была тихой; для Globus-TV добавлена собственная мягкая
+   синтезированная эмбиент-подложка (гармоники 110/165/220/330 Гц + pink
+   noise), без сторонних сэмплов.
+
+4. snow.mp4 — "Снегопад"
+   Источник: «Landschaftsschutzgebiet Volkspark Rehberge lub 2026-01-03
+   snowing.webm»
+   Автор: Lukas Beck
+   Лицензия: Creative Commons Attribution 4.0
+   https://creativecommons.org/licenses/by/4.0/
+   https://commons.wikimedia.org/wiki/File:Landschaftsschutzgebiet_Volkspark_Rehberge_lub_2026-01-03_snowing.webm
+   Изменения: фрагмент 10 с → зеркальный цикл 20 с, масштаб 4K→1080p,
+   H.264/AAC, оригинальный звук усилен и зациклен.
+
+5. summer_beach.mp4 — "Летний берег"
+   Источник: «Beach filmed with a drone.webm»
+   Автор: Nicolas de Camaret
+   Лицензия: Creative Commons Attribution 2.0
+   https://creativecommons.org/licenses/by/2.0/
+   https://commons.wikimedia.org/wiki/File:Beach_filmed_with_a_drone.webm
+   Описание кадра: тропический берег с пальмами, бирюзовой водой и волнами;
+   в выбранном фрагменте людей в кадре нет.
+   Изменения: фрагмент 8.4 с → зеркальный цикл 16.8 с, H.264/AAC.
+   У исходника не было аудио; в качестве прибоя использована аудиодорожка
+   ролика ocean.mp4 (автор Alexander Grebenkov, CC BY 3.0), зацикленная
+   зеркально. Атрибуция обоих авторов обязательна.
+
+6. forest.mp4 — "Лес"
+   Источник: «Mazandaran Province 04.ogv»
+   Автор: Mostafameraji
+   Лицензия: CC0 1.0 Universal (общественное достояние)
+   https://creativecommons.org/publicdomain/zero/1.0/
+   https://commons.wikimedia.org/wiki/File:Mazandaran_Province_04.ogv
+   Описание кадра: изумрудные листья папоротника в лесах Мазендарана.
+   Изменения: фрагмент 14 с → зеркальный цикл 28 с, H.264/AAC.
+   У исходника не было аудио; для Globus-TV добавлен собственный мягкий
+   синтезированный шелест листвы (pink noise, ФВЧ/ФНЧ + медленная
+   амплитудная модуляция), зацикленный зеркально, без сторонних сэмплов.
+
+7. Часы — не видео и не аудиофайл: полноэкранные аналоговые часы рисуются
+   приложением на Canvas по локальному времени устройства. Светящиеся стрелки
+   часов, минут и секунд плавно обновляются 10 раз в секунду. Реализация:
+   app/src/main/java/ru/andreygeben/vhssatclient/ui/AmbientClockScreen.kt.
+
+Атрибуция и лицензии включены в APK. При распространении сборки сохраняйте
+этот файл; лицензии CC BY требуют указания авторов и отметки об изменениях.
+
+--- ДОПОЛНЕНИЕ: три новые спокойные сцены ---
+
+8. wheat.mp4 — «Пшеница»
+   Источник: «ASMR field of wheat - nature.webm»
+   Автор: Coup 53
+   Лицензия: Creative Commons Attribution 3.0
+   https://creativecommons.org/licenses/by/3.0/
+   https://commons.wikimedia.org/wiki/File:ASMR_field_of_wheat_-_nature.webm
+   Изменения: фрагмент 10 с (с 3-й секунды) → зеркальный цикл 20 с,
+   1920x1080 25 fps, H.264 High/AAC 192 kbit/s; исходная аудиодорожка.
+   В кадре зелёное колосящееся поле (не золотое), ветер и живая рябь травы.
+
+9. birch_grove.mp4 — «Берёзовая роща»
+   Оригинальная художественная анимация Globus-TV, не документальная съёмка.
+   Автор: проект Globus-TV / процедурная графика.
+   Лицензия исходного кода и графики: MIT (LICENSE проекта).
+   Генератор: tools/generate_ambient_scenes.py. 30 с, 1920x1080, 25 fps,
+   H.264 High; медленный плавный проезд камеры. Белые стволы с чечевичками,
+   полупрозрачная молодая листва, мягкий рассвет. Звук — оригинальный
+   синтезированный ветер (pink noise + фильтры), без сторонних сэмплов.
+
+10. conifer_forest.mp4 — «Хвойный лес»
+   Оригинальная художественная анимация Globus-TV, не документальная съёмка.
+   Автор: проект Globus-TV / процедурная графика. Лицензия: MIT.
+   Генератор: tools/generate_ambient_scenes.py. 30 с, 1920x1080, 25 fps,
+   H.264 High; плавный медленный проезд. Ярусные силуэты елей в несколько
+   планов, холодный туман, лучи и редкие золотистые искры. Звук —
+   оригинальный синтезированный тихий ветер (brown noise + фильтры).
