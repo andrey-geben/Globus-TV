@@ -19,8 +19,8 @@ android {
         applicationId = "ru.andreygeben.vhssatclient"
         minSdk = 23        // <-- было 21, стало 23
         targetSdk = 35
-        versionCode = 24
-        versionName = "1.10.8"
+        versionCode = 25
+        versionName = "1.10.9"
     }
 
     // Two independently installable products share the TV player/theme code.
@@ -33,8 +33,8 @@ android {
         create("standalone") {
             dimension = "edition"
             applicationId = "ru.andreygeben.globustv"
-            versionCode = 11
-            versionName = "1.1.9"
+            versionCode = 12
+            versionName = "1.1.10"
             // NextLib includes FFmpeg decoders for TV CPUs (TCL here is 32-bit ARM).
             ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         }

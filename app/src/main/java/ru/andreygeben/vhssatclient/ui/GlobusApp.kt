@@ -370,13 +370,13 @@ private fun GlobusSourcesScreen(
             } catch (e: Exception) { message = "Ошибка обновления: ${e.message}" } finally { busy = false }
         }
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun importLocal(file: java.io.File) {
+        if (busy) return
         busy = true; message = "Читаю файл плейлиста…"
         scope.launch {
             try {
-                val (filename, list) = withContext(Dispatchers.IO) { GlobusPlaylist.fromUri(context, uri) }
-                val source = GlobusSource(title = filename, kind = "file", url = filename)
+                val (filename, list) = withContext(Dispatchers.IO) { GlobusPlaylist.fromFile(file) }
+                val source = GlobusSource(title = filename, kind = "file", url = file.absolutePath)
                 saveNew(source, list)
             } catch (e: Exception) { message = "Не удалось открыть файл: ${e.message}"; busy = false }
         }
@@ -456,11 +456,16 @@ private fun GlobusSourcesScreen(
                         }
                     }
                     Button(onClick = { form = ""; reset() }, enabled = !busy, modifier = Modifier.padding(top = 10.dp)) { Text("Назад к источникам") } }
+                "files" -> GlobusLocalPicker(
+                    context = context,
+                    onPick = { file -> importLocal(file) },
+                    onCancel = { if (!busy) { form = ""; reset() } }
+                )
                 else -> {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(onClick = { form = "url" }, enabled = !busy) { Text("＋ Ссылка M3U") }
                         Button(onClick = { form = "xtream" }, enabled = !busy) { Text("Xtream Codes") }
-                        Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("＋ Файл .m3u") }
+                        Button(onClick = { form = "files" }, enabled = !busy) { Text("＋ Файл .m3u") }
                         Button(onClick = { form = "public" }, enabled = !busy) { Text("Найти открытый плейлист") }
                     }
                     Spacer(Modifier.height(16.dp))

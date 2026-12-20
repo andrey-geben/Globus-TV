@@ -328,4 +328,11 @@ object GlobusPlaylist {
         val raw = (uri.lastPathSegment ?: "playlist.m3u").substringAfterLast('/').substringAfterLast(':')
         return raw to list
     }
+    /** Reads an M3U the user chose in Globus-TV's own browser (TV storage or mounted USB). */
+    fun fromFile(file: java.io.File): Pair<String, List<GlobusEntry>> {
+        if (!file.isFile || file.length() > MAX_PLAYLIST) throw IOException("Файл недоступен или больше 32 МБ")
+        val list = parse(file.readText(Charsets.UTF_8))
+        if (list.isEmpty()) throw IOException("В файле не найдено каналов HTTP(S)")
+        return file.nameWithoutExtension.ifBlank { "Локальный плейлист" } to list
+    }
 }
