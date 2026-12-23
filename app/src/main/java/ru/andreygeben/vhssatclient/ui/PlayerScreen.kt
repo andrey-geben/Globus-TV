@@ -42,6 +42,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -101,6 +104,7 @@ fun PlayerScreen(
     val context = LocalContext.current
     val hostView = LocalView.current
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val frameStore = remember { FrameGeometryStore(context) }
     // One screen-wide profile for ALL channels (never keyed by channel id).
     var profile by remember { mutableStateOf(frameStore.load()) }
@@ -119,6 +123,7 @@ fun PlayerScreen(
     val keyStepPx = with(density) { MANUAL_MOVE_STEP_DP.dp.toPx() }
     val initialUrl = streamUrl ?: "${serverUrl.trimEnd('/')}/hls/${channel.id}/index.m3u8"
     var playbackUrl by remember(channel.id, initialUrl) { mutableStateOf(initialUrl) }
+    var isForeground by remember { mutableStateOf(true) }
     var ready by remember(channel.id) {
         mutableStateOf(streamUrl != null || !channel.onDemand || channel.running)
     }
@@ -626,6 +631,9 @@ fun PlayerScreen(
     // re-resolves a media playlist when muxed audio is proven, otherwise it
     // reconnects the same URL before reporting a problem.
     fun startStream() {
+        // A backgrounded Activity must never restart audio (including from the
+        // delayed audio-recovery loop). ON_RESUME re-arms playback explicitly.
+        if (!isForeground) return
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         exoPlayer.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -635,6 +643,7 @@ fun PlayerScreen(
         exoPlayer.playWhenReady = true
     }
     fun startArchiveStream(url: String) {
+        if (!isForeground) return
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
@@ -653,6 +662,46 @@ fun PlayerScreen(
         exoPlayer.seekTo(target)
         archiveNowSec = System.currentTimeMillis() / 1000L
         activityTick++
+    }
+    // Leaving the app (Home, switching apps, a finished task) only stops the
+    // Activity; it does not remove PlayerScreen from composition. Without this
+    // observer ExoPlayer keeps the audio renderer playing in the background.
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        var resumeAfterBackground = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    isForeground = false
+                    resumeAfterBackground = exoPlayer.playWhenReady
+                    if (resumeAfterBackground) {
+                        exoPlayer.pause()
+                        Log.i(PLAYER_TAG, "Lifecycle pause: playback paused, will resume after ON_RESUME")
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isForeground = false
+                    // Belt and braces: a delayed callback cannot leave sound on.
+                    if (exoPlayer.playWhenReady) exoPlayer.pause()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    isForeground = true
+                    if (resumeAfterBackground) {
+                        resumeAfterBackground = false
+                        if (archivePlaybackUrl == null) {
+                            // For a live HLS channel reconnecting to the live edge
+                            // is preferable to resuming a stale buffered position.
+                            startStream()
+                        } else {
+                            exoPlayer.playWhenReady = true
+                        }
+                        Log.i(PLAYER_TAG, "Lifecycle resume: playback re-armed")
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(exoPlayer, playbackUrl, archivePlaybackUrl) {
         audioIssue = null
@@ -1060,7 +1109,7 @@ fun PlayerScreen(
             enter = fadeIn(tween(durationMillis = 220)),
             exit = fadeOut(tween(durationMillis = 450))
         ) {
-            PlayerInfoCard(channel)
+            PlayerInfoCard(channel, timeShiftAvailable = archiveAvailable)
         }
 
         if (panelOpen && !manualEditing) {
@@ -1935,7 +1984,7 @@ private fun PreparingScreen(channel: Channel) {
 }
 
 @Composable
-private fun PlayerInfoCard(channel: Channel) {
+private fun PlayerInfoCard(channel: Channel, timeShiftAvailable: Boolean = false) {
     val accent = VhsColors.ChannelAccents[Math.floorMod(channel.id - 1, VhsColors.ChannelAccents.size)]
     val shape = RoundedCornerShape(19.dp)
 
@@ -2031,7 +2080,64 @@ private fun PlayerInfoCard(channel: Channel) {
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (timeShiftAvailable) {
+                Spacer(Modifier.height(7.dp))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(VhsColors.Teal.copy(alpha = 0.13f))
+                        .border(1.dp, VhsColors.Teal.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TimeShiftClockIcon(Modifier.size(19.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = "Тайм-шифт доступен",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = VhsColors.Teal,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "·  OK → Архив",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = VhsColors.TextSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun TimeShiftClockIcon(modifier: Modifier = Modifier, color: Color = VhsColors.Teal) {
+    Canvas(modifier = modifier) {
+        val stroke = 1.9.dp.toPx()
+        val radius = (size.minDimension - stroke) / 2f
+        val c = center
+        drawCircle(color = color, radius = radius, style = Stroke(width = stroke))
+        // minute hand: 12 o'clock
+        drawLine(
+            color = color,
+            start = c,
+            end = Offset(c.x, c.y - radius * 0.62f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        // hour hand: about 2 o'clock
+        drawLine(
+            color = color,
+            start = c,
+            end = Offset(c.x + radius * 0.36f, c.y - radius * 0.30f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawCircle(color = color, radius = stroke * 0.92f, center = c)
     }
 }
 
