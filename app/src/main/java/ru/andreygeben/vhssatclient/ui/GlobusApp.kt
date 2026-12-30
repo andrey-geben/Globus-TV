@@ -88,7 +88,6 @@ fun GlobusApp() {
     var lastFocusedChannelId by remember { mutableStateOf<Int?>(null) }
     var restoreChannelId by remember { mutableStateOf<Int?>(null) }
     var selectedGroup by remember { mutableStateOf("all") }
-    var tableView by remember { mutableStateOf(store.tableView()) }
     val ambientItems = remember(customAmbient) {
         GlobusAmbient.items + customAmbient.map { GlobusAmbient.fromCustom(it) }
     }
@@ -293,13 +292,20 @@ fun GlobusApp() {
                             (if (hiddenSilentCount > 0) "  ·  без звука скрыто: $hiddenSilentCount" else "") +
                             (if (hiddenAdult > 0) "  ·  18+ СКРЫТО: $hiddenAdult" else ""),
                         initialGroup = selectedGroup, onGroupChange = { selectedGroup = it },
-                        tableView = tableView, onViewChange = { enabled ->
-                            tableView = enabled
-                            store.setTableView(enabled)
-                        },
                         restoreChannelId = restoreChannelId,
                         onRestoreHandled = { restoreChannelId = null },
                         onChannelFocused = { id -> lastFocusedChannelId = id },
+                        previewRequest = { channel ->
+                            val source = active
+                            val entry = entries.getOrNull(channel.id - 1)
+                            val isHttp = entry != null && (
+                                entry.url.startsWith("http://", ignoreCase = true) ||
+                                    entry.url.startsWith("https://", ignoreCase = true)
+                            )
+                            if (source != null && channel.sourceType == "iptv" && entry != null && isHttp) {
+                                ChannelPreviewRequest(entry.url, GlobusHealth.headers(entry, source))
+                            } else null
+                        },
                         onSettings = { showSources = true },
                         onCameras = { showCameras = true },
                         onFavoriteToggle = { ch ->
@@ -655,10 +661,9 @@ private fun GlobusSourcesScreen(
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(VhsColors.BackgroundDeep, VhsColors.Background, Color(0xFF050D14))))) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 48.dp, vertical = 30.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                GlobusMark(64)
-                Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Globus-TV", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 38.sp, fontWeight = FontWeight.Bold), color = VhsColors.TextPrimary)
+                    GlobusLogo(Modifier.height(44.dp).aspectRatio(GLOBUS_LOGO_ASPECT))
+                    Spacer(Modifier.height(4.dp))
                     Text("Источники каналов на этом телевизоре", style = MaterialTheme.typography.bodyLarge, color = VhsColors.TextSecondary)
                 }
                 if (form.isEmpty() && sources.isNotEmpty()) Button(onClick = { if (!busy) onClose() }) { Text("← К каналам") }

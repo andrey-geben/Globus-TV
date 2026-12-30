@@ -15,9 +15,6 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed as lazyItemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -48,6 +45,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +53,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.tv.material3.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -76,6 +77,8 @@ private data class ChannelGroup(
 private data class GroupTab(val id: String, val label: String, val count: Int)
 
 private const val LONG_PRESS_REORDER_MS = 250L
+private const val PREVIEW_START_DELAY_MS = 700L
+private const val PREVIEW_RELEASE_DELAY_MS = 2_500L
 
 private fun groupIdFor(sourceType: String): String = when (sourceType) {
     "ambient" -> "ambient"
@@ -119,17 +122,21 @@ fun ChannelGridScreen(
     onFavoriteToggle: ((Channel) -> Unit)? = null,
     initialGroup: String = "all",
     onGroupChange: (String) -> Unit = {},
-    tableView: Boolean = false,
-    onViewChange: ((Boolean) -> Unit)? = null,
     restoreChannelId: Int? = null,
     onRestoreHandled: () -> Unit = {},
     onChannelFocused: ((Int) -> Unit)? = null,
+    previewRequest: ((Channel) -> ChannelPreviewRequest?)? = null,
     onCameras: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val firstCardFocus = remember { FocusRequester() }
     val gridState = rememberLazyGridState()
-    val listState = rememberLazyListState()
+    val context = LocalContext.current.applicationContext
+    val previewState = remember(context) { ChannelPreviewState(context) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isForeground by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
     val focusRequesters = remember { mutableMapOf<Int, FocusRequester>() }
     val tabFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     var selectedGroup by remember { mutableStateOf(if (initialGroup == "ambient") "all" else initialGroup) }
@@ -145,6 +152,21 @@ fun ChannelGridScreen(
     // A D-pad click on a tab may move focus into the new grid immediately.
     // Ignore that same event's tail so choosing a group never launches a channel.
     var suppressCardClicksUntil by remember { mutableStateOf(0L) }
+
+    DisposableEffect(previewState) {
+        onDispose { previewState.release() }
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isForeground = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isForeground = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // While moving, the grid shows the local draft. Server list refreshes keep
     // updating the parent; they are applied to the draft only after OK/Cancel.
@@ -248,7 +270,7 @@ fun ChannelGridScreen(
 
     // On return from the player restore the exact card and scroll position,
     // instead of jumping back to the first channel. On normal entry use first.
-    LaunchedEffect(selectedGroup, channels.isNotEmpty(), tableView) {
+    LaunchedEffect(selectedGroup, channels.isNotEmpty()) {
         focusedChannelId = null
         cardHasFocus = false
         if (restoreChannelId != null && ambientShortcuts.any { it.id == restoreChannelId }) {
@@ -261,23 +283,41 @@ fun ChannelGridScreen(
             val targetId = restoreChannelId
             val ordered = visibleGroups.flatMap { it.channels }
             val target = targetId?.let { wanted -> ordered.firstOrNull { it.id == wanted }?.id }
-            if (tableView) {
-                val targetIndex = ordered.indexOfFirst { it.id == target }
-                runCatching { listState.scrollToItem(targetIndex.coerceAtLeast(0)) }
-            } else {
-                var lazyIndex = 0
-                var targetLazy = -1
-                visibleGroups.forEach { group ->
-                    if (target != null && group.channels.any { it.id == target }) targetLazy = lazyIndex + 1 + group.channels.indexOfFirst { it.id == target }
-                    lazyIndex += 1 + group.channels.size
-                }
-                runCatching { gridState.scrollToItem(targetLazy.coerceAtLeast(0)) }
+            var lazyIndex = 0
+            var targetLazy = -1
+            visibleGroups.forEach { group ->
+                if (target != null && group.channels.any { it.id == target }) targetLazy = lazyIndex + 1 + group.channels.indexOfFirst { it.id == target }
+                lazyIndex += 1 + group.channels.size
             }
+            runCatching { gridState.scrollToItem(targetLazy.coerceAtLeast(0)) }
             delay(180)
             val requester = if (target != null) focusRequesters[target] else null
             runCatching { (requester ?: firstCardFocus).requestFocus() }
             if (restoreChannelId != null) onRestoreHandled()
         }
+    }
+
+    val previewChannel = if (
+        previewRequest != null && cardHasFocus && reorderId == null && isForeground && !checking
+    ) {
+        displayChannels.firstOrNull {
+            it.id == focusedChannelId && it.sourceType == "iptv" && it.health != -1
+        }
+    } else null
+    val previewSpec = previewChannel?.let { previewRequest?.invoke(it) }
+    LaunchedEffect(previewChannel?.id, previewSpec, isForeground, cardHasFocus, reorderId, checking) {
+        previewState.hide()
+        val channel = previewChannel
+        val spec = previewSpec
+        if (channel == null || spec == null) {
+            if (previewState.player != null) {
+                delay(PREVIEW_RELEASE_DELAY_MS)
+                previewState.release()
+            }
+            return@LaunchedEffect
+        }
+        delay(PREVIEW_START_DELAY_MS)
+        previewState.show(channel.id, spec)
     }
 
     Box(
@@ -357,11 +397,10 @@ fun ChannelGridScreen(
         ) {
             GridHeader(total = channels.size, live = liveCount, standalone = standalone,
                 contextLabel = headerContext, onSettings = onSettings, onCameras = onCameras, checking = checking,
-                checkDone = checkDone, checkTotal = checkTotal, onCheck = onCheck,
-                tableView = tableView, onViewChange = onViewChange)
+                checkDone = checkDone, checkTotal = checkTotal, onCheck = onCheck)
             Spacer(Modifier.height(13.dp))
             // Persistent calm-scene border between the app header/tabs and the TV list.
-            // It is never a tab, channel card, table row, favorite or health-check item.
+            // It is never a tab, channel card, favorite or health-check item.
             if (standalone && (ambientShortcuts.isNotEmpty() || onAmbientAdd != null)) {
                 AmbientShortcutStrip(
                     modifier = Modifier.fillMaxWidth(),
@@ -416,22 +455,6 @@ fun ChannelGridScreen(
                         else -> "В этой группе пока нет каналов"
                     }
                 )
-            } else if (tableView && standalone) {
-                GlobusChannelTable(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    groups = visibleGroups, listState = listState,
-                    focusRequesters = focusRequesters,
-                    onChannelClick = { channel ->
-                        if (focusedTabId == null) onChannelClick(channel)
-                    },
-                    onFocus = { channel, isFocused ->
-                        if (isFocused) {
-                            focusedChannelId = channel.id
-                            cardHasFocus = true
-                            onChannelFocused?.invoke(channel.id)
-                        } else cardHasFocus = false
-                    }
-                )
             } else {
                 LazyVerticalGrid(
                     // Six narrower cards per row keep three complete rows visible above the footer.
@@ -458,6 +481,7 @@ fun ChannelGridScreen(
                                     if (reorderId == null && focusedTabId == null &&
                                         SystemClock.uptimeMillis() >= suppressCardClicksUntil
                                     ) {
+                                        previewState.hide()
                                         onChannelClick(channel)
                                     }
                                 },
@@ -465,6 +489,7 @@ fun ChannelGridScreen(
                 if (reorderId == null && selectedGroup != "favorites" && !selectedGroup.startsWith("genre:") && channel.sourceType != "ambient" && focusedTabId == null &&
                                         SystemClock.uptimeMillis() >= suppressCardClicksUntil
                                     ) {
+                                        previewState.hide()
                                         workingChannels = channels
                                         reorderGroupId = groupIdFor(channel.sourceType)
                                         reorderKeyLocked = true
@@ -484,6 +509,9 @@ fun ChannelGridScreen(
                                 onLeftAtEdge = if (index % 6 == 0) {
                                     { jumpToGenreTabs() }
                                 } else null,
+                                previewState = previewState.takeIf {
+                                    previewRequest != null && channel.id == focusedChannelId
+                                },
                                 focusRequester = focusRequesters.getOrPut(channel.id) {
                                     if (groupIndex == 0 && index == 0) firstCardFocus else FocusRequester()
                                 }
@@ -498,7 +526,7 @@ fun ChannelGridScreen(
                 liveCount = liveCount,
                 standalone = standalone,
                 totalCount = channels.size,
-                canReorder = !tableView && selectedGroup != "favorites" && !selectedGroup.startsWith("genre:"),
+                canReorder = selectedGroup != "favorites" && !selectedGroup.startsWith("genre:"),
                 reorderName = reorderId?.let { id ->
                     workingChannels.firstOrNull { it.id == id }?.name
                 }
@@ -521,7 +549,7 @@ private fun AmbientShortcutStrip(
         val stripScroll = rememberScrollState()
         val tileWidth = ((maxWidth - 18.dp) / 7).coerceAtLeast(112.dp)
         val addFocus = remember { FocusRequester() }
-        // Deliberately NOT a mosaic/table and NOT channel cards: a compact strip
+        // Deliberately NOT channel cards: a compact strip
         // of equal colour-coded launch buttons, like a decorative trim between
         // the app header and TV list — outside provider sorting/counts/checks.
         Row(
@@ -785,148 +813,6 @@ private fun FavoriteActionButton(favorite: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ViewModeSwitch(tableView: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier.clip(RoundedCornerShape(11.dp))
-            .background(VhsColors.Surface.copy(alpha = 0.9f))
-            .border(1.dp, VhsColors.BlueSoft.copy(alpha = 0.20f), RoundedCornerShape(11.dp))
-            .padding(3.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        ViewModeButton("▦  МОЗАИКА", selected = !tableView, onClick = { onChange(false) })
-        ViewModeButton("☰  ТАБЛИЦА", selected = tableView, onClick = { onChange(true) })
-    }
-}
-
-@Composable
-private fun ViewModeButton(label: String, selected: Boolean, onClick: () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
-    val background by animateColorAsState(
-        if (selected) VhsColors.Blue else if (focused) VhsColors.SurfaceRaised else Color.Transparent,
-        label = "view-mode-background"
-    )
-    val color = if (selected) Color(0xFF06131D) else if (focused) Color.White else VhsColors.TextSecondary
-    Box(
-        modifier = Modifier.height(29.dp).clip(RoundedCornerShape(8.dp)).background(background)
-            .then(if (focused && !selected) Modifier.border(1.dp, VhsColors.BlueSoft.copy(alpha = .65f), RoundedCornerShape(8.dp)) else Modifier)
-            .onFocusChanged { focused = it.isFocused }
-            .onPreviewKeyEvent { event ->
-                if (event.key == Key.DirectionCenter || event.key == Key.Enter) {
-                    if (event.type == KeyEventType.KeyDown) onClick()
-                    true
-                } else false
-            }
-            .focusable()
-            .pointerInput(Unit) { detectTapGestures(onTap = { onClick() }) }
-            .padding(horizontal = 11.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.75.sp), color = color, maxLines = 1)
-    }
-}
-
-@Composable
-private fun GlobusChannelTable(
-    modifier: Modifier,
-    groups: List<ChannelGroup>,
-    listState: androidx.compose.foundation.lazy.LazyListState,
-    focusRequesters: MutableMap<Int, FocusRequester>,
-    onChannelClick: (Channel) -> Unit,
-    onFocus: (Channel, Boolean) -> Unit
-) {
-    val rows = remember(groups) { groups.flatMap { it.channels } }
-    val shape = RoundedCornerShape(20.dp)
-    Box(
-        modifier.clip(shape)
-            .background(Brush.verticalGradient(listOf(Color(0xFF10283A), Color(0xFF0A1A28), Color(0xFF07131E))))
-            .border(1.dp, Brush.linearGradient(listOf(VhsColors.Blue.copy(alpha = .48f), VhsColors.Violet.copy(alpha = .30f), Color.White.copy(alpha = .08f))), shape)
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxWidth().height(2.dp).background(Brush.horizontalGradient(listOf(VhsColors.Blue, VhsColors.Violet, VhsColors.Teal, Color.Transparent))))
-            Row(
-                modifier = Modifier.fillMaxWidth().background(Brush.horizontalGradient(listOf(VhsColors.Blue.copy(alpha = .12f), VhsColors.Violet.copy(alpha = .05f), Color.Transparent)))
-                    .padding(horizontal = 22.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.15.sp)
-                Spacer(Modifier.width(10.dp))
-                Text("№", Modifier.width(46.dp), style = style, color = VhsColors.BlueSoft)
-                Text("КАНАЛ", Modifier.weight(1f), style = style, color = VhsColors.BlueSoft)
-                Text("ГРУППА", Modifier.width(220.dp), style = style, color = VhsColors.TextMuted)
-                Text("СТАТУС", Modifier.width(140.dp), style = style, color = VhsColors.TextMuted)
-                Text("★", Modifier.width(36.dp), style = style.copy(fontSize = 15.sp), color = VhsColors.Amber)
-            }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = .07f)))
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(top = 6.dp, bottom = 10.dp)
-            ) {
-                lazyItemsIndexed(rows, key = { _, channel -> "table-${channel.id}" }) { index, channel ->
-                    ChannelTableRow(
-                        index = index, channel = channel,
-                        focusRequester = focusRequesters.getOrPut(channel.id) { FocusRequester() },
-                        onClick = { onChannelClick(channel) },
-                        onFocusChange = { onFocus(channel, it) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChannelTableRow(
-    index: Int, channel: Channel, focusRequester: FocusRequester,
-    onClick: () -> Unit, onFocusChange: (Boolean) -> Unit
-) {
-    var focused by remember { mutableStateOf(false) }
-    val accent = VhsColors.ChannelAccents[Math.floorMod(channel.id - 1, VhsColors.ChannelAccents.size)]
-    val background by animateColorAsState(
-        if (focused) accent.copy(alpha = 0.28f) else if (index % 2 == 0) Color.White.copy(alpha = 0.018f) else Color.Transparent,
-        label = "table-row-background"
-    )
-    val shape = RoundedCornerShape(11.dp)
-    val (status, statusColor) = when {
-        channel.health == 1 -> "ОНЛАЙН" to VhsColors.Green
-        channel.health == -1 -> "НЕ ОТВЕЧАЕТ" to VhsColors.Rose
-        channel.standaloneMode -> "?" to VhsColors.TextMuted
-        channel.running -> "LIVE" to VhsColors.Green
-        channel.onDemand -> "ПО ЗАПРОСУ" to VhsColors.BlueSoft
-        else -> "НЕДОСТУПЕН" to VhsColors.TextMuted
-    }
-    val row = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp).height(52.dp).clip(shape)
-        .background(background)
-        .then(if (focused) Modifier.border(1.2.dp, accent.copy(alpha = .78f), shape) else Modifier)
-        .focusRequester(focusRequester)
-        .onFocusChanged {
-            focused = it.isFocused
-            onFocusChange(it.isFocused)
-        }
-        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
-        .padding(horizontal = 12.dp)
-    Row(row, verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(3.dp).height(23.dp).clip(CircleShape).background(if (focused) accent else accent.copy(alpha = .32f)))
-        Spacer(Modifier.width(7.dp))
-        Text(channel.channelNumber.toString().padStart(2, '0'), Modifier.width(46.dp),
-            style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = if (focused) Color.White else accent)
-        Text(channel.name, Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium),
-            color = if (focused) Color.White else VhsColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(channel.groupTitle ?: "Без группы", Modifier.width(220.dp),
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp), color = VhsColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Row(Modifier.width(140.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(statusColor))
-            Spacer(Modifier.width(7.dp))
-            Text(status, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = .45.sp), color = statusColor, maxLines = 1)
-        }
-        Text(if (channel.favorite) "★" else "☆", Modifier.width(36.dp),
-            style = MaterialTheme.typography.titleLarge.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold),
-            color = if (channel.favorite) VhsColors.Amber else Color.White.copy(alpha = .17f), textAlign = TextAlign.Center)
-    }
-}
-
-@Composable
 private fun GroupTabs(
     tabs: List<GroupTab>,
     selectedId: String,
@@ -1059,12 +945,9 @@ private fun ChannelSectionHeader(group: ChannelGroup) {
 @Composable
 private fun GlobusStandaloneHeader(total: Int, live: Int, contextLabel: String, onSettings: (() -> Unit)?,
                                    onCameras: (() -> Unit)?,
-                                   checking: Boolean, checkDone: Int, checkTotal: Int, onCheck: (() -> Unit)?,
-                                   tableView: Boolean, onViewChange: ((Boolean) -> Unit)?) {
+                                   checking: Boolean, checkDone: Int, checkTotal: Int, onCheck: (() -> Unit)?) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Globus-TV", style = MaterialTheme.typography.titleLarge.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), color = VhsColors.TextPrimary, maxLines = 1, softWrap = false)
-        }
+        Spacer(Modifier.weight(1f))
         Spacer(Modifier.width(12.dp))
         Box(Modifier.width(1.dp).height(30.dp).background(VhsColors.BlueSoft.copy(alpha = 0.28f)))
         Spacer(Modifier.width(12.dp))
@@ -1091,18 +974,15 @@ private fun GlobusStandaloneHeader(total: Int, live: Int, contextLabel: String, 
                 Text("◉  КАМЕРЫ", style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold), color = VhsColors.Teal, maxLines = 1, softWrap = false)
             }
         }
-        if (onViewChange != null) {
-            Spacer(Modifier.width(10.dp))
-            ViewModeSwitch(tableView = tableView, onChange = onViewChange)
-        }
+        Spacer(Modifier.width(14.dp))
+        GlobusLogo(Modifier.height(32.dp).aspectRatio(GLOBUS_LOGO_ASPECT))
     }
 }
 
 @Composable
 private fun GridHeader(total: Int, live: Int, standalone: Boolean = false, contextLabel: String = "",
                         onSettings: (() -> Unit)? = null, onCameras: (() -> Unit)? = null, checking: Boolean = false,
-                        checkDone: Int = 0, checkTotal: Int = 0, onCheck: (() -> Unit)? = null,
-                        tableView: Boolean = false, onViewChange: ((Boolean) -> Unit)? = null) {
+                        checkDone: Int = 0, checkTotal: Int = 0, onCheck: (() -> Unit)? = null) {
     var clock by remember { mutableStateOf(currentTime()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -1111,7 +991,7 @@ private fun GridHeader(total: Int, live: Int, standalone: Boolean = false, conte
         }
     }
     if (standalone) {
-        GlobusStandaloneHeader(total, live, contextLabel, onSettings, onCameras, checking, checkDone, checkTotal, onCheck, tableView, onViewChange)
+        GlobusStandaloneHeader(total, live, contextLabel, onSettings, onCameras, checking, checkDone, checkTotal, onCheck)
         return
     }
 
@@ -1276,10 +1156,14 @@ private fun ChannelCard(
     isMoving: Boolean,
     onFocusChange: (Boolean) -> Unit = {},
     onLeftAtEdge: (() -> Unit)? = null,
+    previewState: ChannelPreviewState? = null,
     focusRequester: FocusRequester? = null
 ) {
     val accent = VhsColors.ChannelAccents[Math.floorMod(channel.id - 1, VhsColors.ChannelAccents.size)]
     var focused by remember { mutableStateOf(false) }
+    val previewMine = previewState?.channelId == channel.id
+    val previewVisible = previewMine && previewState?.firstFrame == true
+    val previewPlayer = if (previewMine) previewState?.player else null
     val scope = rememberCoroutineScope()
     var okHeld by remember { mutableStateOf(false) }
     var longPressFired by remember { mutableStateOf(false) }
@@ -1343,6 +1227,7 @@ private fun ChannelCard(
     }
     val hint = when {
         isMoving -> "OK — сохранить"
+        previewVisible -> "LIVE · OK — открыть"
         channel.health == 1 -> channel.healthDetail ?: "Проверен · поток отвечает"
         channel.health == -1 -> channel.healthDetail ?: "Поток не отвечает"
         channel.standaloneMode -> "OK — открыть поток"
@@ -1429,20 +1314,42 @@ private fun ChannelCard(
         }
 
     Box(modifier = modifier) {
+        if (previewPlayer != null) {
+            ChannelPreviewSurface(
+                player = previewPlayer,
+                aspect = previewState?.aspect ?: FRAME_ASPECT_16_9,
+                modifier = Modifier.matchParentSize().graphicsLayer {
+                    alpha = if (previewVisible) 1f else 0f
+                }
+            )
+            if (previewVisible) {
+                Box(
+                    Modifier.matchParentSize().background(
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = .20f),
+                            0.45f to Color.Black.copy(alpha = .36f),
+                            1f to Color.Black.copy(alpha = .90f)
+                        )
+                    )
+                )
+            }
+        }
         // Oversized translucent channel number as a subtle watermark.
-        Text(
-            text = channel.channelNumber.toString(),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .offset(x = 9.dp, y = 16.dp),
-            style = MaterialTheme.typography.displayLarge.copy(
-                fontSize = 82.sp,
-                fontWeight = FontWeight.Black,
-                lineHeight = 82.sp
-            ),
-            color = accent.copy(alpha = if (logoUrl == null) 0.10f else 0.055f),
-            maxLines = 1
-        )
+        if (!previewVisible) {
+            Text(
+                text = channel.channelNumber.toString(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 9.dp, y = 16.dp),
+                style = MaterialTheme.typography.displayLarge.copy(
+                    fontSize = 82.sp,
+                    fontWeight = FontWeight.Black,
+                    lineHeight = 82.sp
+                ),
+                color = accent.copy(alpha = if (logoUrl == null) 0.10f else 0.055f),
+                maxLines = 1
+            )
+        }
 
         Column(
             modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 11.dp),
@@ -1489,7 +1396,7 @@ private fun ChannelCard(
                         Spacer(Modifier.width(4.dp))
                     }
                     // Channel identity belongs at the top right; health status moves below.
-                    if (logoUrl != null) {
+                    if (logoUrl != null && !previewVisible) {
                         AsyncImage(
                             model = logoUrl,
                             contentDescription = channel.name,

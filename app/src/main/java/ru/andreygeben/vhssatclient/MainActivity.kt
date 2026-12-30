@@ -58,7 +58,7 @@ class MainActivity : ComponentActivity() {
      * the activity is on screen. A window-scoped KEEP_SCREEN_ON flag prevents
      * both display timeout and the Android TV dream/screensaver; it stops
      * applying as soon as this window is no longer visible. Session-wide, so
-     * it covers the intro, channel grid/tables, settings, HDR/HLS playback,
+     * it covers the intro, channel grid, settings, HDR/HLS playback,
      * every built-in calm scene and the full-screen clock.
      */
     private fun keepGlobusAwake() {

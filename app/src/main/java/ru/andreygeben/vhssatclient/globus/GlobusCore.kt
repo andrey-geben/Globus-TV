@@ -203,8 +203,6 @@ class GlobusStore(context: Context) {
     fun select(id: String) { prefs.edit().putString("selected", id).apply() }
     fun adultEnabled(): Boolean = prefs.getBoolean("adult_enabled", false)
     fun setAdultEnabled(enabled: Boolean) { prefs.edit().putBoolean("adult_enabled", enabled).apply() }
-    fun tableView(): Boolean = prefs.getBoolean("channels_table_view", false)
-    fun setTableView(enabled: Boolean) { prefs.edit().putBoolean("channels_table_view", enabled).apply() }
     private fun pinHash(pin: String): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(("globus-tv-parental:$pin").toByteArray()).joinToString("") { "%02x".format(it) }
     /** Default parental PIN is 0000; only a salted hash is persisted. */
