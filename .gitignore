@@ -25,3 +25,11 @@ keystore.properties
 
 # Personal provider playlist: never commit channel URLs/access tokens.
 /app/src/standalone/assets/provider/
+
+# Local working copies and development notes.
+/README-AUTODISCOVERY.md
+/build-autodiscovery.log
+/data/
+/design/
+/network/
+/ui/

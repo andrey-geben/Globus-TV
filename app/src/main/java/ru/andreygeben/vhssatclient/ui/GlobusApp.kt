@@ -49,8 +49,8 @@ private fun channelOf(index: Int, e: GlobusEntry, favorite: Boolean = false): Ch
     standaloneMode = true, healthDetail = e.healthDetail, favorite = favorite, groupTitle = e.group
 )
 
-private fun ambientChannel(item: GlobusAmbientItem, favorite: Boolean): Channel = Channel(
-    id = item.id, name = item.title, channelNumber = GlobusAmbient.items.indexOf(item) + 1,
+private fun ambientChannel(item: GlobusAmbientItem, number: Int, favorite: Boolean): Channel = Channel(
+    id = item.id, name = item.title, channelNumber = number,
     sourceType = "ambient", running = true, onDemand = false, hlsEnabled = 1, health = 1,
     standaloneMode = true, healthDetail = item.description, favorite = favorite,
     groupTitle = GlobusAmbient.GROUP
@@ -70,6 +70,10 @@ fun GlobusApp() {
     var entries by remember { mutableStateOf<List<GlobusEntry>>(emptyList()) }
     var selectedIndex by remember { mutableStateOf<Int?>(null) }
     var selectedAmbientId by remember { mutableStateOf<Int?>(null) }
+    var customAmbient by remember {
+        mutableStateOf(store.customAmbients().filter { java.io.File(it.path).isFile })
+    }
+    var showAmbientManager by remember { mutableStateOf(false) }
     var showSources by remember { mutableStateOf(sources.isEmpty()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -85,6 +89,9 @@ fun GlobusApp() {
     var restoreChannelId by remember { mutableStateOf<Int?>(null) }
     var selectedGroup by remember { mutableStateOf("all") }
     var tableView by remember { mutableStateOf(store.tableView()) }
+    val ambientItems = remember(customAmbient) {
+        GlobusAmbient.items + customAmbient.map { GlobusAmbient.fromCustom(it) }
+    }
     val cameraStore = remember { CameraStore(context) }
     var cameras by remember { mutableStateOf(cameraStore.loadAll()) }
     var showCameras by remember { mutableStateOf(false) }
@@ -146,14 +153,18 @@ fun GlobusApp() {
         } finally { loading = false }
     }
     LaunchedEffect(sources) { if (sources.isEmpty()) showSources = true }
+    val selectedAmbient = ambientItems.firstOrNull { it.id == selectedAmbientId }
+    fun refreshCustomAmbient() {
+        customAmbient = store.customAmbients().filter { java.io.File(it.path).isFile }
+    }
     VhsTvTheme {
         Box(Modifier.fillMaxSize()) {
         when {
-            !introDone -> GlobusLoading(if (sources.isEmpty()) "Добро пожаловать в Globus-TV…" else "Открываем твои каналы…")
-            selectedAmbientId != null && GlobusAmbient.byId(selectedAmbientId)?.kind == "clock" -> {
-                val pos = GlobusAmbient.items.indexOfFirst { it.id == selectedAmbientId }
+            !introDone -> GlobusLoading(if (sources.isEmpty()) "Добро пожаловать в Globus-TV…" else "Один плеер — весь мир")
+            selectedAmbient != null && selectedAmbient.kind == "clock" -> {
+                val pos = ambientItems.indexOfFirst { it.id == selectedAmbient.id }
                 fun step(delta: Int) {
-                    val next = GlobusAmbient.items[(pos + delta + GlobusAmbient.items.size) % GlobusAmbient.items.size]
+                    val next = ambientItems[(pos + delta + ambientItems.size) % ambientItems.size]
                     selectedAmbientId = next.id; lastFocusedChannelId = next.id
                 }
                 AmbientClockScreen(
@@ -162,20 +173,20 @@ fun GlobusApp() {
                     onPrev = { step(-1) }
                 )
             }
-            selectedAmbientId != null && GlobusAmbient.byId(selectedAmbientId) != null -> {
-                val item = GlobusAmbient.byId(selectedAmbientId)!!
-                val pos = GlobusAmbient.items.indexOf(item)
+            selectedAmbient != null -> {
+                val item = selectedAmbient
+                val pos = ambientItems.indexOf(item)
                 PlayerScreen(
-                    channel = ambientChannel(item, store.favoriteKey(GlobusAmbient.uri(item)) in favorites),
+                    channel = ambientChannel(item, pos + 1, store.favoriteKey(GlobusAmbient.uri(item)) in favorites),
                     serverUrl = "", streamUrl = GlobusAmbient.uri(item), loop = true,
                     cameras = cameras,
                     onBack = { restoreChannelId = lastFocusedChannelId; selectedAmbientId = null },
                     onNextChannel = {
-                        val next = GlobusAmbient.items[(pos + 1) % GlobusAmbient.items.size]
+                        val next = ambientItems[(pos + 1) % ambientItems.size]
                         selectedAmbientId = next.id; lastFocusedChannelId = next.id
                     },
                     onPrevChannel = {
-                        val prev = GlobusAmbient.items[(pos + GlobusAmbient.items.size - 1) % GlobusAmbient.items.size]
+                        val prev = ambientItems[(pos + ambientItems.size - 1) % ambientItems.size]
                         selectedAmbientId = prev.id; lastFocusedChannelId = prev.id
                     }
                 )
@@ -197,6 +208,24 @@ fun GlobusApp() {
                     onPrevChannel = {
                         var i = idx - 1; while (i >= 0 && !adultEnabled && entries[i].adult) i--
                         if (i >= 0) { selectedIndex = i; lastFocusedChannelId = i + 1 }
+                    }
+                )
+            }
+            showAmbientManager -> {
+                GlobusAmbientManagerScreen(
+                    store = store,
+                    items = customAmbient,
+                    onChanged = { refreshCustomAmbient() },
+                    onAdded = { id ->
+                        refreshCustomAmbient()
+                        restoreChannelId = id
+                        lastFocusedChannelId = id
+                        showAmbientManager = false
+                    },
+                    onClose = {
+                        restoreChannelId = lastFocusedChannelId?.takeIf { id -> ambientItems.any { it.id == id } }
+                            ?: ambientItems.firstOrNull()?.id
+                        showAmbientManager = false
                     }
                 )
             }
@@ -234,8 +263,8 @@ fun GlobusApp() {
                     if (adultEnabled || !e.adult) channelOf(i, e, store.favoriteKey(e.url) in favorites) else null
                 }
                 val hiddenAdult = entries.size - providerChannels.size
-                val ambientChannels = GlobusAmbient.items.map { item ->
-                    ambientChannel(item, store.favoriteKey(GlobusAmbient.uri(item)) in favorites)
+                val ambientChannels = ambientItems.mapIndexed { index, item ->
+                    ambientChannel(item, index + 1, store.favoriteKey(GlobusAmbient.uri(item)) in favorites)
                 }
                 val channels = providerChannels
                 BackHandler { showSources = true }
@@ -243,6 +272,7 @@ fun GlobusApp() {
                     ChannelGridScreen(
                         channels = channels,
                         ambientShortcuts = ambientChannels,
+                        onAmbientAdd = { showAmbientManager = true },
                         onChannelClick = { ch ->
                             lastFocusedChannelId = ch.id
                             if (ch.sourceType == "ambient") {
@@ -274,7 +304,7 @@ fun GlobusApp() {
                         onCameras = { showCameras = true },
                         onFavoriteToggle = { ch ->
                             val ambient = ch.sourceType == "ambient"
-                            val url = if (ambient) GlobusAmbient.byId(ch.id)?.let { GlobusAmbient.uri(it) }
+                            val url = if (ambient) ambientItems.firstOrNull { it.id == ch.id }?.let { GlobusAmbient.uri(it) }
                                 else entries.getOrNull(ch.id - 1)?.url
                             if (url != null && active != null) {
                                 favorites = if (ambient) {
@@ -343,6 +373,134 @@ private fun GlobusLoading(text: String) {
             Text(text, style = MaterialTheme.typography.headlineSmall.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp), color = VhsColors.TextPrimary)
             Spacer(Modifier.height(8.dp))
             Text("Твой плейлист · открытые каналы · прямое воспроизведение", style = MaterialTheme.typography.bodyMedium.copy(fontSize = 16.sp), color = VhsColors.TextSecondary)
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun GlobusAmbientManagerScreen(
+    store: GlobusStore,
+    items: List<GlobusCustomAmbient>,
+    onChanged: () -> Unit,
+    onAdded: (Int) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    var picking by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    BackHandler {
+        if (picking) { picking = false; message = null } else onClose()
+    }
+
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(VhsColors.BackgroundDeep, VhsColors.Background, Color(0xFF050D14))))) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 48.dp, vertical = 30.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlobusMark(64)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (picking) "Добавить свой ролик" else "Спокойные сцены",
+                        style = MaterialTheme.typography.headlineMedium.copy(fontSize = 38.sp, fontWeight = FontWeight.Bold),
+                        color = VhsColors.TextPrimary
+                    )
+                    Text(
+                        if (picking) "Выберите видео на телевизоре или USB‑накопителе"
+                        else "Ваши расслабляющие ролики в ленте «Успокоение»",
+                        style = MaterialTheme.typography.bodyLarge, color = VhsColors.TextSecondary
+                    )
+                }
+                Button(onClick = {
+                    if (picking) { picking = false; message = null } else onClose()
+                }) { Text(if (picking) "← К моим роликам" else "← К каналам") }
+            }
+            Spacer(Modifier.height(18.dp))
+            message?.let {
+                Text(
+                    it, color = VhsColors.Amber, style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .background(VhsColors.Surface.copy(alpha = .9f))
+                        .border(1.dp, VhsColors.Amber.copy(alpha = .32f), RoundedCornerShape(10.dp)).padding(14.dp)
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+            if (picking) {
+                GlobusLocalPicker(
+                    context = context,
+                    mode = GlobusLocalPickerMode.VIDEO,
+                    onPick = { file ->
+                        runCatching { store.addCustomAmbient(file) }
+                            .onSuccess { added ->
+                                message = null
+                                onChanged()
+                                onAdded(added.id)
+                            }
+                            .onFailure { message = "Не удалось добавить ролик: ${it.message ?: "файл недоступен"}" }
+                    },
+                    onCancel = { picking = false; message = null }
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Globus‑TV запоминает путь к файлу и не копирует его. Если удалить файл с накопителя, сцена исчезнет из ленты.",
+                    color = VhsColors.TextMuted, style = MaterialTheme.typography.bodySmall
+                )
+            } else {
+                Button(onClick = { picking = true; message = null }) { Text("＋ Добавить видео") }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Поддерживаются MP4, MKV, WebM, MOV, TS и другие видеофайлы. Добавленный ролик появляется в ленте «Успокоение» и повторяется по кругу.",
+                    color = VhsColors.TextSecondary, style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    "МОИ РОЛИКИ", color = VhsColors.BlueSoft,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                )
+                Spacer(Modifier.height(8.dp))
+                if (items.isEmpty()) {
+                    Text(
+                        "Пока нет своих роликов. Нажмите «＋ Добавить видео» и выберите файл на телевизоре или USB‑накопителе.",
+                        color = VhsColors.TextSecondary, style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp))
+                            .background(VhsColors.Surface.copy(alpha = .78f))
+                            .border(1.dp, VhsColors.Blue.copy(alpha = .18f), RoundedCornerShape(13.dp)).padding(16.dp)
+                    )
+                } else {
+                    items.forEach { item ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 5.dp).clip(RoundedCornerShape(13.dp))
+                                .background(Brush.linearGradient(listOf(VhsColors.SurfaceRaised, VhsColors.Surface)))
+                                .border(1.dp, VhsColors.Blue.copy(alpha = .18f), RoundedCornerShape(13.dp)).padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    item.title, color = VhsColors.TextPrimary,
+                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "Личный ролик · ${java.io.File(item.path).name} · зациклено",
+                                    color = VhsColors.TextSecondary, style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(onClick = {
+                                runCatching { store.removeCustomAmbient(item.id) }
+                                    .onSuccess { message = null }
+                                    .onFailure { message = "Не удалось удалить ролик: ${it.message ?: "ошибка записи"}" }
+                                onChanged()
+                            }) { Text("Удалить") }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Удаляются только добавленные вами ролики; встроенные сцены остаются. Файлы на накопителе при удалении не стираются.",
+                    color = VhsColors.TextMuted, style = MaterialTheme.typography.bodySmall
+                )
+            }
         }
     }
 }
@@ -421,18 +579,60 @@ private fun GlobusSourcesScreen(
             catch (e: Exception) { message = "Не удалось: ${e.message}"; busy = false }
         }
     }
+    fun addIptvPortal() {
+        if (busy) return
+        if (user.isNotBlank() != pass.isNotBlank()) {
+            message = "Укажите и логин, и пароль IPTVPORTAL или оставьте оба поля пустыми"
+            return
+        }
+        busy = true
+        message = "Определяю IPTVPORTAL в сети провайдера…"
+        scope.launch {
+            try {
+                val portal = withContext(Dispatchers.IO) {
+                    IptvPortalClient.connect(user.trim(), pass)
+                }
+                val portalTitle = "IPTVPORTAL · " + portal.providerName.ifBlank { "провайдер" }
+                val existing = sources.firstOrNull { it.kind == "iptvportal" && it.url == portal.portalBase }
+                val source = (existing ?: GlobusSource(
+                    title = portalTitle, kind = "iptvportal", url = portal.portalBase
+                )).copy(
+                    title = portalTitle,
+                    url = portal.portalBase,
+                    username = user.trim(),
+                    encryptedPassword = if (pass.isBlank()) "" else GlobusSecret.encrypt(pass),
+                    password = pass,
+                    portalMac = portal.mac,
+                )
+                saveNew(source, portal.entries)
+            } catch (e: Exception) {
+                message = "IPTVPORTAL: ${e.message ?: "не удалось получить список"}"
+                busy = false
+            }
+        }
+    }
     fun refreshSource(src: GlobusSource) {
         if (busy) return
         busy = true; message = "Обновляю «${src.title}»…"
         scope.launch {
             try {
                 val list = withContext(Dispatchers.IO) {
-                    val parsed = if (src.kind == "file") {
+                    val parsed = if (src.kind == "iptvportal") {
+                        val portal = IptvPortalClient.load(src.url, src.portalMac, src.username, src.password)
+                        val title = if (portal.providerName.isBlank()) src.title else
+                            "IPTVPORTAL · " + portal.providerName
+                        val updated = src.copy(
+                            title = title,
+                            portalMac = portal.mac.ifBlank { src.portalMac },
+                        )
+                        if (updated != src) store.upsert(updated)
+                        TimeShift.enrichFromSidecar(updated, portal.entries)
+                    } else if (src.kind == "file") {
                         GlobusPlaylist.fromFile(java.io.File(src.url)).second
                     } else {
-                        GlobusPlaylist.load(src)
+                        TimeShift.enrichFromSidecar(src, GlobusPlaylist.load(src))
                     }
-                    TimeShift.enrichFromSidecar(src, parsed)
+                    parsed
                 }
                 withContext(Dispatchers.IO) { store.cacheEntries(src.id, list) }
                 message = "Обновлено: ${src.title} · ${list.size} каналов"; onChanged()
@@ -525,6 +725,18 @@ private fun GlobusSourcesScreen(
                         }
                     }
                     Button(onClick = { form = ""; reset() }, enabled = !busy, modifier = Modifier.padding(top = 10.dp)) { Text("Назад к источникам") } }
+                "iptvportal" -> {
+                    GlobusFormTitle(
+                        "IPTVPORTAL — каналы провайдера",
+                        "Провайдер определяется по сети телевизора. Если он подключён к IPTVPORTAL, приложение получит каналы по вашему тарифу. Если авторизация идёт по сети/IP, просто нажмите «Подключить» — логин и пароль не нужны."
+                    )
+                    GlobusInput("Логин IPTVPORTAL (необязательно)", user) { user = it }
+                    GlobusInput("Пароль IPTVPORTAL (необязательно)", pass, password = true) { pass = it }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 8.dp)) {
+                        Button(onClick = { addIptvPortal() }, enabled = !busy) { Text("Подключить") }
+                        Button(onClick = { form = ""; reset() }, enabled = !busy) { Text("Отмена") }
+                    }
+                }
                 "files" -> GlobusLocalPicker(
                     context = context,
                     onPick = { file -> importLocal(file) },
@@ -536,6 +748,7 @@ private fun GlobusSourcesScreen(
                         Button(onClick = { form = "xtream" }, enabled = !busy) { Text("Xtream Codes") }
                         Button(onClick = { form = "files" }, enabled = !busy) { Text("＋ Файл .m3u") }
                         Button(onClick = { form = "public" }, enabled = !busy) { Text("Найти открытый плейлист") }
+                        Button(onClick = { form = "iptvportal"; message = null }, enabled = !busy) { Text("IPTVPORTAL") }
                     }
                     Spacer(Modifier.height(16.dp))
                     if (sources.isEmpty()) {

@@ -105,6 +105,7 @@ private fun moveWithinGroup(
 fun ChannelGridScreen(
     channels: List<Channel>,
     ambientShortcuts: List<Channel> = emptyList(),
+    onAmbientAdd: (() -> Unit)? = null,
     onChannelClick: (Channel) -> Unit,
     onReorder: (List<Int>) -> Unit,
     serverUrl: String = "",
@@ -130,6 +131,7 @@ fun ChannelGridScreen(
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
     val focusRequesters = remember { mutableMapOf<Int, FocusRequester>() }
+    val tabFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     var selectedGroup by remember { mutableStateOf(if (initialGroup == "ambient") "all" else initialGroup) }
     var focusedTabId by remember { mutableStateOf<String?>(null) }
     var focusedChannelId by remember { mutableStateOf<Int?>(null) }
@@ -233,6 +235,13 @@ fun ChannelGridScreen(
         if (reorderId == null) return
         reorderId = null
         reorderGroupId = null
+    }
+
+    fun jumpToGenreTabs() {
+        if (reorderId != null) return
+        val targetId = (tabs.firstOrNull { it.id == selectedGroup } ?: tabs.firstOrNull())?.id ?: return
+        val requester = tabFocusRequesters.getOrPut(targetId) { FocusRequester() }
+        runCatching { requester.requestFocus() }
     }
 
     BackHandler(enabled = reorderId != null) { cancelReorder() }
@@ -353,11 +362,12 @@ fun ChannelGridScreen(
             Spacer(Modifier.height(13.dp))
             // Persistent calm-scene border between the app header/tabs and the TV list.
             // It is never a tab, channel card, table row, favorite or health-check item.
-            if (standalone && ambientShortcuts.isNotEmpty()) {
+            if (standalone && (ambientShortcuts.isNotEmpty() || onAmbientAdd != null)) {
                 AmbientShortcutStrip(
                     modifier = Modifier.fillMaxWidth(),
                     items = ambientShortcuts, focusRequesters = focusRequesters,
                     firstFocus = firstAmbientFocus,
+                    onAdd = onAmbientAdd,
                     onOpen = { channel -> onChannelClick(channel) },
                     onFocused = { channel ->
                         focusedChannelId = channel.id
@@ -375,6 +385,7 @@ fun ChannelGridScreen(
                     GroupTabs(
                         tabs = tabs, selectedId = selectedGroup,
                         showGroupsLabel = !standalone,
+                        focusRequesters = tabFocusRequesters,
                         onFocusState = { tabId, isFocused ->
                             if (isFocused) focusedTabId = tabId
                             else if (focusedTabId == tabId) focusedTabId = null
@@ -470,6 +481,9 @@ fun ChannelGridScreen(
                                     }
                                     else cardHasFocus = false
                                 },
+                                onLeftAtEdge = if (index % 6 == 0) {
+                                    { jumpToGenreTabs() }
+                                } else null,
                                 focusRequester = focusRequesters.getOrPut(channel.id) {
                                     if (groupIndex == 0 && index == 0) firstCardFocus else FocusRequester()
                                 }
@@ -499,12 +513,14 @@ private fun AmbientShortcutStrip(
     items: List<Channel>,
     focusRequesters: MutableMap<Int, FocusRequester>,
     firstFocus: FocusRequester,
+    onAdd: (() -> Unit)?,
     onOpen: (Channel) -> Unit,
     onFocused: (Channel) -> Unit
 ) {
     BoxWithConstraints(modifier) {
         val stripScroll = rememberScrollState()
         val tileWidth = ((maxWidth - 18.dp) / 7).coerceAtLeast(112.dp)
+        val addFocus = remember { FocusRequester() }
         // Deliberately NOT a mosaic/table and NOT channel cards: a compact strip
         // of equal colour-coded launch buttons, like a decorative trim between
         // the app header and TV list — outside provider sorting/counts/checks.
@@ -522,6 +538,13 @@ private fun AmbientShortcutStrip(
                     },
                     onOpen = { onOpen(channel) },
                     onFocused = { onFocused(channel) }
+                )
+            }
+            if (onAdd != null) {
+                AmbientAddButton(
+                    modifier = Modifier.width(tileWidth),
+                    focusRequester = if (items.isEmpty()) firstFocus else addFocus,
+                    onOpen = onAdd
                 )
             }
         }
@@ -635,27 +658,39 @@ private fun genreLook(tabId: String): AmbientLook? {
 
 private fun ambientLook(id: Int): AmbientLook = when (id) {
     GlobusAmbient.items.first { it.fileName == "fireplace.mp4" }.id -> AmbientLook(Color(0xFFFB923C), Color(0xFFB91C1C), Color.White)
-    GlobusAmbient.items.first { it.fileName == "ocean.mp4" }.id -> AmbientLook(Color(0xFF0D9488), Color(0xFF0C4A6E), Color.White)
     GlobusAmbient.items.first { it.fileName == "summer_beach.mp4" }.id -> AmbientLook(Color(0xFFF59E0B), Color(0xFF0891B2), Color.White)
-    GlobusAmbient.items.first { it.fileName == "forest.mp4" }.id -> AmbientLook(Color(0xFF16A34A), Color(0xFF064E3B), Color.White)
     GlobusAmbient.items.first { it.fileName == "aurora.mp4" }.id -> AmbientLook(Color(0xFF10B981), Color(0xFF6366F1), Color.White)
     GlobusAmbient.items.first { it.fileName == "snow.mp4" }.id -> AmbientLook(Color(0xFFBAE6FD), Color(0xFF60A5FA), Color(0xFF0B2540))
     GlobusAmbient.items.first { it.fileName == "wheat.mp4" }.id -> AmbientLook(Color(0xFFF6C453), Color(0xFFB7791F), Color(0xFF2A1B02))
-    GlobusAmbient.items.first { it.fileName == "birch_grove.mp4" }.id -> AmbientLook(Color(0xFFB8DCB5), Color(0xFF5D9B82), Color(0xFF0C2A20))
-    GlobusAmbient.items.first { it.fileName == "conifer_forest.mp4" }.id -> AmbientLook(Color(0xFF3BA995), Color(0xFF0C4A52), Color.White)
     else -> AmbientLook(Color(0xFF475569), Color(0xFF1E1B4B), Color.White)
 }
 
+private val customAmbientLooks = listOf(
+    AmbientLook(Color(0xFFA78BFA), Color(0xFF6D28D9), Color.White),
+    AmbientLook(Color(0xFFF472B6), Color(0xFFBE185D), Color.White),
+    AmbientLook(Color(0xFF2DD4BF), Color(0xFF0F766E), Color(0xFF031A17)),
+    AmbientLook(Color(0xFF60A5FA), Color(0xFF4338CA), Color.White),
+    AmbientLook(Color(0xFFFBBF5A), Color(0xFFC2410C), Color(0xFF261303)),
+)
+
+private fun ambientLookFor(channelId: Int): AmbientLook =
+    if (channelId >= GlobusAmbient.CUSTOM_ID_BASE) {
+        customAmbientLooks[Math.floorMod(channelId - GlobusAmbient.CUSTOM_ID_BASE, customAmbientLooks.size)]
+    } else ambientLook(channelId)
+
+private val AmbientAddLook = AmbientLook(Color(0xFF38BDF8), Color(0xFF8B7CF6), Color(0xFF06131D))
+
 @Composable
-private fun AmbientShortcutButton(
-    channel: Channel,
+private fun AmbientShortcutTile(
     modifier: Modifier,
+    look: AmbientLook,
+    label: String,
+    interactionKey: Any,
     focusRequester: FocusRequester,
     onOpen: () -> Unit,
     onFocused: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    val look = remember(channel.id) { ambientLook(channel.id) }
     val shape = RoundedCornerShape(2.dp)
     val scale by animateFloatAsState(if (focused) 1.025f else 1f, animationSpec = tween(140), label = "ambient-button-scale")
     val elevation by animateDpAsState(if (focused) 12.dp else 2.dp, animationSpec = tween(140), label = "ambient-button-elevation")
@@ -677,17 +712,44 @@ private fun AmbientShortcutButton(
                 } else false
             }
             .focusable()
-            .pointerInput(channel.id) { detectTapGestures(onTap = { onOpen() }) }
+            .pointerInput(interactionKey) { detectTapGestures(onTap = { onOpen() }) }
             .padding(horizontal = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            channel.name, modifier = Modifier.fillMaxWidth(),
+            label, modifier = Modifier.fillMaxWidth(),
             style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.sp),
             color = look.ink, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, textAlign = TextAlign.Center
         )
     }
+}
+
+@Composable
+private fun AmbientShortcutButton(
+    channel: Channel,
+    modifier: Modifier,
+    focusRequester: FocusRequester,
+    onOpen: () -> Unit,
+    onFocused: () -> Unit
+) {
+    val look = remember(channel.id) { ambientLookFor(channel.id) }
+    AmbientShortcutTile(
+        modifier = modifier, look = look, label = channel.name, interactionKey = channel.id,
+        focusRequester = focusRequester, onOpen = onOpen, onFocused = onFocused
+    )
+}
+
+@Composable
+private fun AmbientAddButton(
+    modifier: Modifier,
+    focusRequester: FocusRequester,
+    onOpen: () -> Unit
+) {
+    AmbientShortcutTile(
+        modifier = modifier, look = AmbientAddLook, label = "＋ Добавить", interactionKey = "ambient-add",
+        focusRequester = focusRequester, onOpen = onOpen, onFocused = {}
+    )
 }
 
 @Composable
@@ -870,6 +932,7 @@ private fun GroupTabs(
     selectedId: String,
     onFocusState: (String, Boolean) -> Unit,
     onSelect: (String) -> Unit,
+    focusRequesters: MutableMap<String, FocusRequester>,
     showGroupsLabel: Boolean = true
 ) {
     val tabsScroll = rememberScrollState()
@@ -881,6 +944,7 @@ private fun GroupTabs(
         tabs.forEach { tab ->
             val selected = tab.id == selectedId
             var focused by remember(tab.id) { mutableStateOf(false) }
+            val tabFocusRequester = focusRequesters.getOrPut(tab.id) { FocusRequester() }
             val interactionSource = remember(tab.id) { MutableInteractionSource() }
             val look = genreLook(tab.id) ?: AmbientLook(Color(0xFF64748B), Color(0xFF334155), Color.White)
             val alpha = if (selected) 1f else .50f
@@ -895,6 +959,7 @@ private fun GroupTabs(
                     .clip(RoundedCornerShape(2.dp))
                     .background(Brush.linearGradient(listOf(look.start.copy(alpha = alpha), look.end.copy(alpha = alpha))))
                     .border(if (focused) 1.5.dp else 1.dp, if (focused) Color.White else Color.White.copy(alpha = if (selected) .30f else .16f), RoundedCornerShape(2.dp))
+                    .focusRequester(tabFocusRequester)
                     .onFocusChanged {
                         focused = it.isFocused
                         onFocusState(tab.id, it.isFocused)
@@ -1210,6 +1275,7 @@ private fun ChannelCard(
     reorderMode: Boolean,
     isMoving: Boolean,
     onFocusChange: (Boolean) -> Unit = {},
+    onLeftAtEdge: (() -> Unit)? = null,
     focusRequester: FocusRequester? = null
 ) {
     val accent = VhsColors.ChannelAccents[Math.floorMod(channel.id - 1, VhsColors.ChannelAccents.size)]
@@ -1314,6 +1380,10 @@ private fun ChannelCard(
         }
         .onPreviewKeyEvent { event ->
             if (reorderMode) return@onPreviewKeyEvent false
+            if (onLeftAtEdge != null && event.key == Key.DirectionLeft) {
+                if (event.type == KeyEventType.KeyDown) onLeftAtEdge()
+                return@onPreviewKeyEvent true
+            }
             if (event.key != Key.DirectionCenter && event.key != Key.Enter) {
                 return@onPreviewKeyEvent false
             }

@@ -425,7 +425,7 @@ fun PlayerScreen(
     fun openCamera(cam: CameraConfig) {
         if (cam.rtspUrl.isNullOrBlank() && cam.snapshotUrl.isNullOrBlank()) return
         val old = activeCamera
-        if (old != null && old.id != cam.id) {
+        if (old != null && old.id != cam.id && old.ptzSupported) {
             ptzSeq++
             cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(old) } }
         }
@@ -449,7 +449,7 @@ fun PlayerScreen(
     fun closeCamera() {
         val cam = activeCamera ?: return
         ptzSeq++
-        cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(cam) } }
+        if (cam.ptzSupported) cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(cam) } }
         activeCamera = null
         cameraFullscreen = false
         Log.i(PLAYER_TAG, "Camera closed")
@@ -468,6 +468,7 @@ fun PlayerScreen(
     }
 
     fun stopPtz(cam: CameraConfig) {
+        if (!cam.ptzSupported) return
         ptzSeq++
         cameraScope.launch(Dispatchers.IO) { runCatching { OnvifClient.ptzStop(cam) } }
     }
@@ -501,7 +502,9 @@ fun PlayerScreen(
     // read timeout does not expire while the server is still preparing it.
     LaunchedEffect(channel.id) {
         if (!ready) {
-            withContext(Dispatchers.IO) { warmOnDemand(initialUrl) }
+            if (channel.sourceType != "ambient") {
+                withContext(Dispatchers.IO) { warmOnDemand(initialUrl) }
+            }
             ready = true
         }
     }
@@ -713,6 +716,9 @@ fun PlayerScreen(
         }
         Log.i(PLAYER_TAG, "Starting playback (extension renderer mode ON, no PREFER)")
         startStream()
+        // A relaxing clip may legitimately have no audio track; only live TV
+        // needs the silent-audio recovery loop.
+        if (channel.sourceType == "ambient") return@LaunchedEffect
         var retries = 0
         while (true) {
             delay(if (retries == 0) 18_000L else 8_000L)

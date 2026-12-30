@@ -28,10 +28,12 @@ import javax.crypto.spec.GCMParameterSpec
 data class GlobusSource(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
-    val kind: String, // url | file | xtream — all sources are supplied by the user
+    val kind: String, // url | file | xtream | iptvportal
     val url: String = "",
     val username: String = "",
     val encryptedPassword: String = "",
+    /** Stable terminal identifier returned by IPTVPORTAL after first registration. */
+    val portalMac: String = "",
     val epgUrl: String = "",
     val userAgent: String = "",
     val referer: String = "",
@@ -41,6 +43,7 @@ data class GlobusSource(
     val kindLabel: String get() = when (kind) {
         "xtream" -> "XTREAM CODES"
         "file" -> "ФАЙЛ"
+        "iptvportal" -> "IPTVPORTAL"
         else -> "M3U / M3U8"
     }
     val detail: String get() = when (kind) {
@@ -105,27 +108,46 @@ object GlobusCatalog {
 }
 
 data class GlobusAmbientItem(
-    val id: Int, val title: String, val description: String, val fileName: String, val kind: String = "video"
+    val id: Int,
+    val title: String,
+    val description: String,
+    val fileName: String,
+    val kind: String = "video",
+    /** Absolute local path for kind == "local"; never used for bundled scenes. */
+    val path: String = ""
+)
+
+/** User-selected video referenced from local storage; the file is not copied into the APK. */
+@Serializable
+data class GlobusCustomAmbient(
+    val id: Int,
+    val title: String,
+    val path: String,
+    val addedAt: Long = System.currentTimeMillis()
 )
 
 /** Original calming pseudo-channels bundled with Globus-TV. They never use a provider or network. */
 object GlobusAmbient {
     const val GROUP = "Успокоение"
     const val FAVORITES_ID = "ambient-favorites"
+    const val CUSTOM_ID_BASE = 20_000
     val items = listOf(
         GlobusAmbientItem(10008, "Камин", "Тёплый огонь · треск поленьев · зациклено", "fireplace.mp4"),
-        GlobusAmbientItem(10006, "Море", "Прибой у берега Исландии · зациклено", "ocean.mp4"),
         GlobusAmbientItem(10004, "Летний берег", "Лагуна, пальмы и прибой · зациклено", "summer_beach.mp4"),
-        GlobusAmbientItem(10010, "Лес", "Зелёный папоротник и шелест листвы · зациклено", "forest.mp4"),
         GlobusAmbientItem(10002, "Сияние", "Аврора над заливом Глейшер · зациклено", "aurora.mp4"),
         GlobusAmbientItem(10007, "Снегопад", "Тихий зимний парк под снегом · зациклено", "snow.mp4"),
         GlobusAmbientItem(10011, "Пшеница", "Зелёное поле под ласковым ветром · зациклено", "wheat.mp4"),
-        GlobusAmbientItem(10012, "Берёзовая роща", "Белые стволы и мягкий рассвет · авторская анимация", "birch_grove.mp4"),
-        GlobusAmbientItem(10013, "Хвойный лес", "Ели в тумане и тихий ветер · авторская анимация", "conifer_forest.mp4"),
         GlobusAmbientItem(10009, "Часы", "Аналоговые стрелки · реальное время", "", "clock")
     )
-    fun uri(item: GlobusAmbientItem): String =
-        if (item.kind == "clock") "asset:///clock/analog" else "asset:///ambient/${item.fileName}"
+    fun fromCustom(item: GlobusCustomAmbient) = GlobusAmbientItem(
+        id = item.id, title = item.title, description = "Личный ролик · зациклено",
+        fileName = "", kind = "local", path = item.path
+    )
+    fun uri(item: GlobusAmbientItem): String = when (item.kind) {
+        "clock" -> "asset:///clock/analog"
+        "local" -> Uri.fromFile(java.io.File(item.path)).toString()
+        else -> "asset:///ambient/${item.fileName}"
+    }
     fun byId(id: Int?): GlobusAmbientItem? = items.firstOrNull { it.id == id }
 }
 
@@ -202,6 +224,36 @@ class GlobusStore(context: Context) {
         if (!updated.add(key)) updated.remove(key)
         prefs.edit().putStringSet("favorites_$sourceId", updated).apply()
         return updated.toSet()
+    }
+    fun customAmbients(): List<GlobusCustomAmbient> {
+        val raw = prefs.getString("custom_ambient", "[]") ?: "[]"
+        return try { json.decodeFromString<List<GlobusCustomAmbient>>(raw) } catch (_: Exception) { emptyList() }
+    }
+    private fun saveCustomAmbients(items: List<GlobusCustomAmbient>) {
+        prefs.edit().putString("custom_ambient", json.encodeToString(items)).apply()
+    }
+    /** Adds a local video once. The stable id survives restarts and playlist refreshes. */
+    fun addCustomAmbient(file: java.io.File): GlobusCustomAmbient {
+        val path = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        val existing = customAmbients()
+        existing.firstOrNull { it.path == path }?.let { return it }
+        val baseTitle = file.nameWithoutExtension.replace('_', ' ').replace(Regex("\\s+"), " ").trim()
+            .ifBlank { "Моё видео" }
+        val taken = existing.map { it.title }.toSet()
+        var title = baseTitle.take(28)
+        var suffix = 2
+        while (title in taken) {
+            val tail = " ($suffix)"
+            title = baseTitle.take((28 - tail.length).coerceAtLeast(1)) + tail
+            suffix++
+        }
+        val id = maxOf(GlobusAmbient.CUSTOM_ID_BASE, (existing.maxOfOrNull { it.id } ?: 0) + 1)
+        val added = GlobusCustomAmbient(id = id, title = title, path = path)
+        saveCustomAmbients(existing + added)
+        return added
+    }
+    fun removeCustomAmbient(id: Int) {
+        saveCustomAmbients(customAmbients().filterNot { it.id == id })
     }
     private fun cacheFile(id: String) = java.io.File(app.filesDir, "globus_" + id.filter { it.isLetterOrDigit() || it == '-' } + ".json")
     fun entries(id: String): List<GlobusEntry> = try { json.decodeFromString<List<GlobusEntry>>(cacheFile(id).readText()) } catch (_: Exception) { emptyList() }
@@ -319,6 +371,11 @@ object GlobusPlaylist {
     suspend fun load(source: GlobusSource): List<GlobusEntry> = withContext(Dispatchers.IO) {
         when (source.kind) {
             "file" -> throw IOException("Локальный файл уже сохранён в приложении")
+            "iptvportal" -> {
+                IptvPortalClient.load(
+                    source.url, source.portalMac, source.username, source.password
+                ).entries
+            }
             "xtream" -> {
                 if (source.url.isBlank() || source.username.isBlank() || source.password.isBlank()) throw IOException("Заполните адрес, логин и пароль Xtream")
                 val text = fetchText(xtreamUrl(source), source.userAgent, source.referer)

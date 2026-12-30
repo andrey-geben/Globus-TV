@@ -222,135 +222,418 @@ private fun DrawScope.drawSatellite(
     val rx = w * spec.rxFactor
     val ry = h * spec.ryFactor
     val angle = angleDeg * PI.toFloat() / 180f
-    val c = cos(angle)
-    val s = sin(angle)
-    val px = cx + rx * c
-    val py = cy + ry * s
-    val vx = -rx * s * spec.direction
-    val vy = ry * c * spec.direction
-    val tangent = atan2(vy, vx) * 180f / PI.toFloat()
-    val p = Offset(px, py)
+    val p = Offset(cx + rx * cos(angle), cy + ry * sin(angle))
     val glow = 0.72f + 0.28f * sin(angle * 2f + spec.initial)
-    val dp = 1.dp.toPx()
 
     rotate(spec.tilt, Offset(cx, cy)) {
-        // Local luminous halo around the satellite.
-        drawCircle(spec.color.copy(alpha = 0.13f * glow), radius = 21f * dp, center = p)
-        drawCircle(spec.color.copy(alpha = 0.22f * glow), radius = 10.5f * dp, center = p)
-
-        rotate(tangent, p) {
-            // Two photovoltaic wings either side of the metallic bus. Deep blue
-            // cells with cyan grid-lines read unmistakably as solar panels.
-            val wingW = 9.2f * dp
-            val wingH = 10.4f * dp
-            val wingTop = py - wingH / 2f
-            val corner = CornerRadius(1.55f * dp, 1.55f * dp)
-            val left = px - 17.3f * dp
-            val right = px + 8.1f * dp
-            val cellBrush = Brush.linearGradient(
-                colors = listOf(Color(0xFF0EA5E9), Color(0xFF2563EB), Color(0xFF4338CA)),
-                start = Offset(px - 17.3f * dp, py - 5f * dp),
-                end = Offset(px + 17.3f * dp, py + 5f * dp),
-            )
-            drawRoundRect(
-                brush = cellBrush,
-                topLeft = Offset(left, wingTop),
-                size = Size(wingW, wingH),
-                cornerRadius = corner,
-            )
-            drawRoundRect(
-                brush = cellBrush,
-                topLeft = Offset(right, wingTop),
-                size = Size(wingW, wingH),
-                cornerRadius = corner,
-            )
-            val edge = Color(0xFFBAE6FD).copy(alpha = 0.78f)
-            drawRoundRect(
-                color = edge,
-                topLeft = Offset(left, wingTop),
-                size = Size(wingW, wingH),
-                cornerRadius = corner,
-                style = Stroke(width = 0.85f * dp),
-            )
-            drawRoundRect(
-                color = edge,
-                topLeft = Offset(right, wingTop),
-                size = Size(wingW, wingH),
-                cornerRadius = corner,
-                style = Stroke(width = 0.85f * dp),
-            )
-            // PV cell grid: two columns × three rows per wing.
-            val cellColor = Color(0xFFDDF5FF).copy(alpha = 0.41f)
-            for (wx in listOf(left, right)) {
-                for (fraction in listOf(1f / 3f, 2f / 3f)) {
-                    val x = wx + wingW * fraction
-                    drawLine(
-                        color = cellColor,
-                        start = Offset(x, wingTop + 1.1f * dp),
-                        end = Offset(x, wingTop + wingH - 1.1f * dp),
-                        strokeWidth = 0.58f * dp,
-                    )
-                }
-                for (fraction in listOf(1f / 3f, 2f / 3f)) {
-                    val y = wingTop + wingH * fraction
-                    drawLine(
-                        color = cellColor,
-                        start = Offset(wx + 0.9f * dp, y),
-                        end = Offset(wx + wingW - 0.9f * dp, y),
-                        strokeWidth = 0.58f * dp,
-                    )
-                }
-            }
-            // Short mounting struts into the central bus.
-            drawLine(
-                color = edge.copy(alpha = 0.86f),
-                start = Offset(px - 8.2f * dp, py),
-                end = Offset(px + 8.2f * dp, py),
-                strokeWidth = 1.35f * dp,
-            )
-        }
-
-        // Polished spherical silver bus, a subtle hemisphere seam and accent rim.
-        val bodyRadius = 6.5f
+        // Soft luminous halo behind the silver body.
+        val haloRadius = 36f * 1.dp.toPx()
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    Color.White,
-                    Color(0xFFD8E7F7),
-                    Color(0xFF94AEC9),
-                    Color(0xFF38516D),
-                    Color(0xFF0B1829),
+                    spec.color.copy(alpha = 0.20f * glow),
+                    spec.color.copy(alpha = 0.07f * glow),
+                    Color.Transparent,
                 ),
-                center = Offset(px - 2.25f * dp, py - 2.55f * dp),
-                radius = 9.6f * dp,
+                center = p,
+                radius = haloRadius,
             ),
-            radius = bodyRadius * dp,
+            radius = haloRadius,
             center = p,
         )
-        rotate(tangent, p) {
-            drawOval(
-                color = Color(0xFF0B1B2D).copy(alpha = 0.34f),
-                topLeft = Offset(px - 2.15f * dp, py - bodyRadius * dp),
-                size = Size(4.3f * dp, bodyRadius * 2f * dp),
-                style = Stroke(width = 0.75f * dp),
+
+        // Undo the orbit tilt so the satellite keeps the reference attitude:
+        // dish at lower-left, cylindrical bus rising to upper-right.
+        rotate(-spec.tilt, p) {
+            drawReferenceSatellite(p)
+        }
+    }
+}
+
+private const val SAT_REF_ANCHOR_X = 270f
+private const val SAT_REF_ANCHOR_Y = 176.5f
+private const val SAT_REF_SCALE_DP = 0.1333f
+
+private fun quadPath(a: Offset, b: Offset, c: Offset, d: Offset): Path = Path().apply {
+    moveTo(a.x, a.y)
+    lineTo(b.x, b.y)
+    lineTo(c.x, c.y)
+    lineTo(d.x, d.y)
+    close()
+}
+
+/**
+ * Vector redraw of the supplied satellite reference. Coordinates are in the
+ * 540x360 reference space; the outer transform maps them into the orbit.
+ * The artwork is intentionally assembled from paths and gradients only, so
+ * it stays crisp on every Android TV density and needs no bitmap asset.
+ */
+private fun DrawScope.drawReferenceSatellite(center: Offset) {
+    val unit = SAT_REF_SCALE_DP * 1.dp.toPx()
+    withTransform({
+        translate(center.x, center.y)
+        scale(unit, unit, pivot = Offset.Zero)
+        translate(-SAT_REF_ANCHOR_X, -SAT_REF_ANCHOR_Y)
+    }) {
+        drawSatellitePanel(
+            a = Offset(48f, 88f),
+            b = Offset(117f, 48f),
+            c = Offset(255f, 129f),
+            d = Offset(185f, 164f),
+        )
+        drawSatellitePanel(
+            a = Offset(283f, 225f),
+            b = Offset(354f, 184f),
+            c = Offset(494f, 266f),
+            d = Offset(422f, 307f),
+        )
+
+        // Short mounting arms from the bus to each photovoltaic wing.
+        drawLine(
+            color = Color(0xFF919BA6),
+            start = Offset(228f, 150f),
+            end = Offset(246f, 133f),
+            strokeWidth = 5.4f,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = Color(0xFF707983),
+            start = Offset(311f, 193f),
+            end = Offset(302f, 207f),
+            strokeWidth = 5.4f,
+            cap = StrokeCap.Round,
+        )
+
+        drawSatelliteBus()
+        drawSatelliteDish()
+    }
+}
+
+private fun DrawScope.drawSatellitePanel(
+    a: Offset,
+    b: Offset,
+    c: Offset,
+    d: Offset,
+) {
+    // Visible side/underside of the solar array, then the blue face.
+    val thick = Offset(3.2f, 4.8f)
+    drawPath(
+        quadPath(a + thick, b + thick, c + thick, d + thick),
+        Color(0xFF343E4A),
+    )
+    val face = quadPath(a, b, c, d)
+    drawPath(
+        face,
+        brush = Brush.linearGradient(
+            colors = listOf(
+                Color(0xFF3B8BD7),
+                Color(0xFF2462A9),
+                Color(0xFF123E71),
+            ),
+            start = a,
+            end = d,
+        ),
+    )
+    drawPath(
+        face,
+        brush = Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.15f),
+                Color.Transparent,
+                Color.Black.copy(alpha = 0.10f),
+            ),
+            start = b,
+            end = d,
+        ),
+    )
+
+    // 13 columns along the wing and 6 rows across it, as on the reference.
+    val du = b - a
+    val dv = d - a
+    fun point(u: Float, v: Float) = Offset(
+        a.x + du.x * u + dv.x * v,
+        a.y + du.y * u + dv.y * v,
+    )
+    val grid = Color(0xFFC7D9EC)
+    for (i in 1 until 13) {
+        val u = i / 13f
+        drawLine(
+            color = grid.copy(alpha = 0.48f),
+            start = point(u, 0.015f),
+            end = point(u, 0.985f),
+            strokeWidth = 1.25f,
+            cap = StrokeCap.Round,
+        )
+    }
+    for (j in 1 until 6) {
+        val v = j / 6f
+        drawLine(
+            color = grid.copy(alpha = if (j == 3) 0.78f else 0.50f),
+            start = point(0.012f, v),
+            end = point(0.988f, v),
+            strokeWidth = if (j == 3) 2.0f else 1.25f,
+            cap = StrokeCap.Round,
+        )
+    }
+
+    drawPath(
+        face,
+        color = Color(0xFFCCD3DB),
+        style = Stroke(width = 2.0f, join = StrokeJoin.Round),
+    )
+    drawPath(
+        face,
+        color = Color(0xFF0B2A4D).copy(alpha = 0.45f),
+        style = Stroke(width = 0.85f, join = StrokeJoin.Round),
+    )
+    drawLine(
+        color = Color.White.copy(alpha = 0.42f),
+        start = a,
+        end = b,
+        strokeWidth = 1.8f,
+        cap = StrokeCap.Round,
+    )
+}
+
+private fun DrawScope.drawSatelliteBus() {
+    val ax = SAT_REF_ANCHOR_X
+    val ay = SAT_REF_ANCHOR_Y
+    rotate(-28f, pivot = Offset(ax, ay)) {
+        fun cylinder(
+            x0: Float,
+            x1: Float,
+            radius: Float,
+            colors: List<Color>,
+            corner: Float,
+            outline: Color = Color(0xFF6E7882).copy(alpha = 0.85f),
+        ) {
+            val topLeft = Offset(ax + x0, ay - radius)
+            val size = Size(x1 - x0, radius * 2f)
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = colors,
+                    start = Offset(ax + x0, ay - radius),
+                    end = Offset(ax + x0, ay + radius),
+                ),
+                topLeft = topLeft,
+                size = size,
+                cornerRadius = CornerRadius(corner, corner),
+            )
+            drawRoundRect(
+                color = outline,
+                topLeft = topLeft,
+                size = size,
+                cornerRadius = CornerRadius(corner, corner),
+                style = Stroke(width = 1.4f),
             )
         }
-        drawCircle(
-            color = Color(0xFFBAE6FD).copy(alpha = 0.82f),
-            radius = bodyRadius * dp,
-            center = p,
-            style = Stroke(width = 1.0f * dp),
+
+        val silver = listOf(
+            Color(0xFF7E8791),
+            Color(0xFFD8DEE5),
+            Color(0xFFFFFFFF),
+            Color(0xFFF4F6F9),
+            Color(0xFFD5DCE3),
+            Color(0xFF9DA7B2),
+            Color(0xFF6F7983),
         )
-        drawCircle(
-            color = Color.White.copy(alpha = 0.88f),
-            radius = 1.30f * dp,
-            center = Offset(px - 2.15f * dp, py - 2.35f * dp),
+        val darkMetal = listOf(
+            Color(0xFF8A929B),
+            Color(0xFF4E5660),
+            Color(0xFF2B3037),
+            Color(0xFF454D56),
+            Color(0xFF7C858E),
         )
-        // Tiny warm photodiode/status glint, echoing the amber USSR outline.
-        drawCircle(
-            color = VhsColors.Amber.copy(alpha = 0.90f),
-            radius = 0.95f * dp,
-            center = Offset(px + 1.65f * dp, py + 1.7f * dp),
+        val collar = listOf(
+            Color(0xFF7F8891),
+            Color(0xFF444C55),
+            Color(0xFF2A3037),
+            Color(0xFF3E454D),
+            Color(0xFF6F7780),
+        )
+
+        // Dark connector between the main bus and the rear canister.
+        cylinder(62f, 96f, 24f, collar, 6f, Color(0xFF2A3036).copy(alpha = 0.9f))
+        // Rear white canister.
+        cylinder(89f, 126f, 29f, silver, 10f, Color(0xFF78828C).copy(alpha = 0.8f))
+        drawOval(
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFFE5E9ED), Color(0xFFC4CBD2), Color(0xFF89939E)),
+                start = Offset(ax + 118f, ay - 29f),
+                end = Offset(ax + 128f, ay + 29f),
+            ),
+            topLeft = Offset(ax + 118f, ay - 29f),
+            size = Size(12f, 58f),
+        )
+        // Rear nozzle.
+        cylinder(124f, 139f, 12.5f, darkMetal, 10f, Color(0xFF2C3238).copy(alpha = 0.95f))
+        drawLine(
+            color = Color(0xFFD4DAE0).copy(alpha = 0.55f),
+            start = Offset(ax + 126f, ay - 5f),
+            end = Offset(ax + 136f, ay - 5f),
+            strokeWidth = 2.2f,
+            cap = StrokeCap.Round,
+        )
+        // Front hub, mostly hidden behind the reflector dish.
+        cylinder(-76f, -45f, 22f, collar, 9f, Color(0xFF2A3036).copy(alpha = 0.9f))
+        // Main white/silver cylindrical bus.
+        cylinder(-47f, 68f, 37f, silver, 19f, Color(0xFF6E7882).copy(alpha = 0.85f))
+        drawOval(
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFF9AA4AE), Color(0xFFE1E6EB), Color(0xFF7B858F)),
+                start = Offset(ax + 58f, ay - 37f),
+                end = Offset(ax + 72f, ay + 37f),
+            ),
+            topLeft = Offset(ax + 58f, ay - 37f),
+            size = Size(15f, 74f),
+        )
+        drawOval(
+            color = Color(0xFF6C7680).copy(alpha = 0.65f),
+            topLeft = Offset(ax + 58f, ay - 37f),
+            size = Size(15f, 74f),
+            style = Stroke(width = 1.4f),
+        )
+        drawOval(
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFF7F8993), Color(0xFFCBD2D9), Color(0xFF98A2AC)),
+                start = Offset(ax - 53f, ay - 37f),
+                end = Offset(ax - 37f, ay + 37f),
+            ),
+            topLeft = Offset(ax - 53f, ay - 37f),
+            size = Size(15f, 74f),
+        )
+        drawLine(
+            color = Color.White.copy(alpha = 0.55f),
+            start = Offset(ax - 33f, ay - 24f),
+            end = Offset(ax + 49f, ay - 24f),
+            strokeWidth = 5f,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = Color(0xFF5E6974).copy(alpha = 0.16f),
+            start = Offset(ax - 32f, ay + 30f),
+            end = Offset(ax + 49f, ay + 30f),
+            strokeWidth = 7f,
+            cap = StrokeCap.Round,
+        )
+        for (x in listOf(-30f, 50f)) {
+            drawLine(
+                color = Color(0xFF5B6671).copy(alpha = 0.14f),
+                start = Offset(ax + x, ay - 35f),
+                end = Offset(ax + x, ay + 35f),
+                strokeWidth = 4f,
+            )
+            drawLine(
+                color = Color.White.copy(alpha = 0.35f),
+                start = Offset(ax + x + 3.5f, ay - 33f),
+                end = Offset(ax + x + 3.5f, ay + 31f),
+                strokeWidth = 1.6f,
+            )
+        }
+        // Highlight on the rear canister.
+        drawLine(
+            color = Color.White.copy(alpha = 0.50f),
+            start = Offset(ax + 96f, ay - 18f),
+            end = Offset(ax + 118f, ay - 18f),
+            strokeWidth = 3.4f,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+private fun DrawScope.drawSatelliteDish() {
+    val dishCenter = Offset(184f, 223f)
+    rotate(-11f, dishCenter) {
+        val outer = Size(116f, 128f)
+        val outerTopLeft = Offset(dishCenter.x - outer.width / 2f, dishCenter.y - outer.height / 2f)
+        drawOval(
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    Color(0xFFF4F6F8),
+                    Color(0xFFD3D8DE),
+                    Color(0xFF8E97A1),
+                    Color(0xFFC9CFD6),
+                ),
+                start = Offset(dishCenter.x - 55f, dishCenter.y - 65f),
+                end = Offset(dishCenter.x + 55f, dishCenter.y + 65f),
+            ),
+            topLeft = outerTopLeft,
+            size = outer,
+        )
+        drawOval(
+            color = Color(0xFF6B747E).copy(alpha = 0.85f),
+            topLeft = outerTopLeft,
+            size = outer,
+            style = Stroke(width = 2.2f),
+        )
+        val inner = Size(104f, 112f)
+        val innerTopLeft = Offset(dishCenter.x - inner.width / 2f, dishCenter.y - inner.height / 2f)
+        drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFD9DDE1),
+                    Color(0xFFB1B6BC),
+                    Color(0xFF878F97),
+                    Color(0xFF6E767E),
+                ),
+                center = Offset(dishCenter.x - 20f, dishCenter.y - 30f),
+                radius = 95f,
+            ),
+            topLeft = innerTopLeft,
+            size = inner,
+        )
+        drawOval(
+            color = Color(0xFF4D555E).copy(alpha = 0.65f),
+            topLeft = innerTopLeft,
+            size = inner,
+            style = Stroke(width = 1.6f),
+        )
+        drawArc(
+            color = Color.White.copy(alpha = 0.55f),
+            startAngle = 205f,
+            sweepAngle = 90f,
+            useCenter = false,
+            topLeft = outerTopLeft,
+            size = outer,
+            style = Stroke(width = 2.2f, cap = StrokeCap.Round),
+        )
+    }
+
+    // Three feed struts crossing the bowl and converging on the receiver horn.
+    val feed = Offset(108f, 267f)
+    for (target in listOf(Offset(157f, 168f), Offset(238f, 239f), Offset(199f, 285f))) {
+        drawLine(
+            color = Color(0xFF4D5560).copy(alpha = 0.95f),
+            start = feed,
+            end = target,
+            strokeWidth = 2.4f,
+            cap = StrokeCap.Round,
+        )
+    }
+    val hornCenter = Offset(98f, 270f)
+    rotate(-25f, hornCenter) {
+        drawRoundRect(
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFFF2F3F5), Color(0xFFC9CFD6), Color(0xFF8E979F)),
+                start = Offset(84f, 265f),
+                end = Offset(84f, 275f),
+            ),
+            topLeft = Offset(84f, 265.5f),
+            size = Size(27f, 9f),
+            cornerRadius = CornerRadius(4.5f, 4.5f),
+        )
+        drawRoundRect(
+            color = Color(0xFF7A838D),
+            topLeft = Offset(84f, 265.5f),
+            size = Size(27f, 9f),
+            cornerRadius = CornerRadius(4.5f, 4.5f),
+            style = Stroke(width = 1.2f),
+        )
+        drawRoundRect(
+            color = Color(0xFF646D77),
+            topLeft = Offset(84.5f, 266f),
+            size = Size(5f, 8f),
+            cornerRadius = CornerRadius(2f, 2f),
         )
     }
 }

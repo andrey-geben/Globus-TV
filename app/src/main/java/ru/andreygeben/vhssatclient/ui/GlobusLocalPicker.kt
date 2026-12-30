@@ -43,6 +43,14 @@ import java.io.File
 
 private data class LocalRoot(val label: String, val dir: File)
 
+enum class GlobusLocalPickerMode { PLAYLIST, VIDEO }
+
+private val PLAYLIST_EXTENSIONS = setOf("m3u", "m3u8")
+private val VIDEO_EXTENSIONS = setOf(
+    "mp4", "m4v", "mkv", "webm", "mov", "ts", "m2ts", "mts", "3gp",
+    "avi", "flv", "mpg", "mpeg", "ogv", "divx"
+)
+
 private fun localRoots(context: Context): List<LocalRoot> {
     val found = LinkedHashMap<String, LocalRoot>()
     val primary = Environment.getExternalStorageDirectory()
@@ -63,13 +71,21 @@ private fun localRoots(context: Context): List<LocalRoot> {
 }
 
 /**
- * Self-contained M3U chooser. Android TV firmware often has no DocumentsUI, so the
- * file button must not depend on OPEN_DOCUMENT. Browses TV storage and mounted
- * removable volumes; only folders and .m3u/.m3u8 files are shown.
+ * Self-contained playlist/video chooser. Android TV firmware often has no
+ * DocumentsUI, so choosing a file must not depend on OPEN_DOCUMENT. Browses TV
+ * storage and mounted removable volumes; folders stay visible while files are
+ * limited to the requested type.
  */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-fun GlobusLocalPicker(context: Context, onPick: (File) -> Unit, onCancel: () -> Unit) {
+fun GlobusLocalPicker(
+    context: Context,
+    mode: GlobusLocalPickerMode = GlobusLocalPickerMode.PLAYLIST,
+    onPick: (File) -> Unit,
+    onCancel: () -> Unit
+) {
+    val videoMode = mode == GlobusLocalPickerMode.VIDEO
+    val extensions = if (videoMode) VIDEO_EXTENSIONS else PLAYLIST_EXTENSIONS
     var accessTick by remember { mutableIntStateOf(0) }
     val legacyReadGranted = Build.VERSION.SDK_INT < 30 ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
@@ -80,7 +96,9 @@ fun GlobusLocalPicker(context: Context, onPick: (File) -> Unit, onCancel: () -> 
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Text("Доступ к файлам на ТВ", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = VhsColors.TextPrimary)
             Spacer(Modifier.height(8.dp))
-            Text("Чтобы показать файлы .m3u с памяти телевизора и USB‑накопителей, разрешите Globus‑TV доступ ко всем файлам в системных настройках. Приложение читает только выбранный вами плейлист.",
+            Text(
+                if (videoMode) "Чтобы показать видео с памяти телевизора и USB‑накопителей, разрешите Globus‑TV доступ ко всем файлам в системных настройках. Приложение читает только выбранный вами ролик."
+                else "Чтобы показать файлы .m3u с памяти телевизора и USB‑накопителей, разрешите Globus‑TV доступ ко всем файлам в системных настройках. Приложение читает только выбранный вами плейлист.",
                 style = MaterialTheme.typography.bodyLarge, color = VhsColors.TextSecondary)
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -105,17 +123,17 @@ fun GlobusLocalPicker(context: Context, onPick: (File) -> Unit, onCancel: () -> 
     // Open the familiar Downloads folder first; other folders/volumes stay reachable.
     var current by remember { mutableStateOf(if (download.exists()) download else roots.firstOrNull()?.dir) }
     val active = current ?: roots.firstOrNull()?.dir
-    val listing = remember(active, accessTick) {
+    val listing = remember(active, accessTick, mode) {
         if (active == null) Result.failure(IllegalStateException("Хранилище недоступно"))
         else runCatching {
             active.listFiles()?.filter { f ->
-                !f.name.startsWith(".") && (f.isDirectory || f.extension.lowercase() in setOf("m3u", "m3u8"))
+                !f.name.startsWith(".") && (f.isDirectory || f.extension.lowercase() in extensions)
             }?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
         }
     }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(VhsColors.Surface.copy(alpha = .82f))
         .border(1.dp, VhsColors.Blue.copy(alpha = .42f), RoundedCornerShape(14.dp)).padding(16.dp)) {
-        Text("Выберите файл .m3u", style = MaterialTheme.typography.headlineSmall.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold), color = VhsColors.TextPrimary)
+        Text(if (videoMode) "Выберите видеофайл" else "Выберите файл .m3u", style = MaterialTheme.typography.headlineSmall.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold), color = VhsColors.TextPrimary)
         Spacer(Modifier.height(4.dp))
         Text(active?.absolutePath ?: "Накопители не найдены", style = MaterialTheme.typography.bodyMedium, color = VhsColors.BlueSoft, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(8.dp))
@@ -131,10 +149,17 @@ fun GlobusLocalPicker(context: Context, onPick: (File) -> Unit, onCancel: () -> 
         }
         Spacer(Modifier.height(8.dp))
         listing.fold(onSuccess = { files ->
-            if (files.isEmpty()) Text("В этой папке нет файлов .m3u или .m3u8. Откройте папку Download или другой накопитель.", color = VhsColors.TextSecondary)
+            if (files.isEmpty()) Text(
+                if (videoMode) "В этой папке нет видеофайлов (MP4, MKV, WebM и другие). Откройте папку Download или другой накопитель."
+                else "В этой папке нет файлов .m3u или .m3u8. Откройте папку Download или другой накопитель.",
+                color = VhsColors.TextSecondary
+            )
             files.forEach { file ->
                 Button(onClick = { if (file.isDirectory) current = file else onPick(file) }, modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-                    Text((if (file.isDirectory) "📁  " else "📄  ") + file.name, maxLines = 1, overflow = TextOverflow.Ellipsis, color = VhsColors.TextPrimary)
+                    Text(
+                        (if (file.isDirectory) "📁  " else if (videoMode) "🎬  " else "📄  ") + file.name,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }, onFailure = { error ->
