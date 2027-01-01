@@ -3,10 +3,17 @@ package ru.andreygeben.vhssatclient.globus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 
 /** Live checks against real iptv-org streams; opt-in so ordinary unit tests stay offline. */
 class GlobusHealthDetectorTest {
+    @Before
+    fun requireLiveOptIn() {
+        assumeTrue("Set GLOBUS_LIVE_TESTS=1 to run live IPTV checks", System.getenv("GLOBUS_LIVE_TESTS") == "1")
+    }
+
     private val headers = GlobusSource(title = "test", kind = "public", url = "")
     private fun probe(name: String, url: String): HealthResult = GlobusHealth.probe(GlobusEntry(name, url), headers)
 

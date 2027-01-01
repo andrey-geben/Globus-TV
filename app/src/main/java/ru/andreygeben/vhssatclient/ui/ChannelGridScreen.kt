@@ -947,6 +947,7 @@ private fun GlobusStandaloneHeader(total: Int, live: Int, contextLabel: String, 
                                    onCameras: (() -> Unit)?,
                                    checking: Boolean, checkDone: Int, checkTotal: Int, onCheck: (() -> Unit)?) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        GlobusClockWeatherPill()
         Spacer(Modifier.weight(1f))
         Spacer(Modifier.width(12.dp))
         Box(Modifier.width(1.dp).height(30.dp).background(VhsColors.BlueSoft.copy(alpha = 0.28f)))

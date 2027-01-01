@@ -33,8 +33,8 @@ android {
         create("standalone") {
             dimension = "edition"
             applicationId = "ru.andreygeben.globustv"
-            versionCode = 36
-            versionName = "1.1.35"
+            versionCode = 37
+            versionName = "1.1.36"
             // NextLib includes FFmpeg decoders for TV CPUs (TCL here is 32-bit ARM).
             ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         }
